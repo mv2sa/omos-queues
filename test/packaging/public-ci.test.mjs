@@ -13,9 +13,10 @@ test('public CI is read-only safe and does not publish artifacts', async () => {
   assert.match(workflow, /persist-credentials: false/);
   assert.match(workflow, /bun install --frozen-lockfile/);
   assert.match(workflow, /bun run check/);
-  for (const sha of [
-    '11d5960a326750d5838078e36cf38b85af677262',
-    '49933ea5288caeca8642d1e84afbd3f7d6820020',
-    '0c5077e51419868618aeaa5fe8019c62421857d6',
-  ]) assert.ok(workflow.includes(sha));
+  for (const action of ['actions/checkout', 'actions/setup-node', 'oven-sh/setup-bun']) {
+    assert.match(workflow, new RegExp(`uses:\\s+${action}@[0-9a-f]{40}\\b`));
+  }
+  for (const match of workflow.matchAll(/uses:\s+(\S+)/g)) {
+    assert.match(match[1], /@[0-9a-f]{40}$/, `Action must be pinned to a 40-char commit SHA: ${match[1]}`);
+  }
 });
