@@ -23,7 +23,7 @@ import { describeMarketplaceConfig } from './marketplace-config.js';
 import { describePrimarySlots } from './primary-slots.js';
 import { ServiceError, badRequest, notFound, toPublicError, unauthorized } from './errors.js';
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.3.3';
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 8_000_000;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);

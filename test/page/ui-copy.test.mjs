@@ -5,6 +5,8 @@ import { createFavoriteSourceController } from '../../src/page/favorites.js';
 import { marketplaceSourceStatus } from '../../src/page/marketplace-panel.js';
 import { variantOptions } from '../../src/page/editor-state.js';
 import { primarySlotExplanation, primaryReviewNotice, queueContext, pickerSearchPresentation } from '../../src/page/workspace-metadata.js';
+import { reopenDraftNotice } from '../../src/page/controller.js';
+import { BUILD_SKIP_REASON } from '../../src/page/portability.js';
 
 test('the first Orchestrator model is only staged and blocked reasons are preserved', () => {
   assert.match(primarySlotExplanation({ category: 'orchestrator', slot: { canCreate: true } }), /stage an override/);
@@ -139,4 +141,40 @@ test('marketplace suppresses only the expected disconnect reason, not a later ge
   assert.deepEqual(marketplaceSourceStatus(disconnected), { disconnected: true, error: '' });
   assert.deepEqual(marketplaceSourceStatus({ ...disconnected, error: 'Source request failed.' }), { disconnected: false, error: 'Source request failed.' });
   assert.deepEqual(marketplaceSourceStatus({ ...disconnected, source: { rootPath: '/synthetic/store' } }), { disconnected: false, error: 'Not configured.' });
+});
+
+test('reopen draft notice and portable import Build skip copy stay grounded and non-automatic', () => {
+  const editor = {
+    target: { path: '/synthetic/omos.jsonc', generation: 'g1' },
+    baseHash: 'a'.repeat(64),
+    groups: [{
+      id: '["agents","coder","model"]',
+      path: ['agents', 'coder', 'model'],
+      models: [{ id: 'prov/a', variant: '' }],
+      original: [{ id: 'prov/a', variant: '' }],
+      readOnlyReason: null,
+    }],
+    primaryCreations: [],
+    marketplace: null,
+    unknown: null,
+    conflict: null,
+  };
+  const notice = reopenDraftNotice(editor, [{
+    id: '00000000-0000-4000-8000-000000000020',
+    targetPath: '/synthetic/omos.jsonc',
+    baseHash: 'a'.repeat(64),
+    originals: [{ path: ['agents', 'coder', 'model'], models: [{ id: 'prov/a', variant: '' }] }],
+    changes: [{ path: ['agents', 'coder', 'model'], models: [{ id: 'prov/b', variant: '' }] }],
+  }]);
+  assert.match(notice.message, /Open Drafts to inspect or recover/);
+  assert.doesNotMatch(notice.message, /recovered automatically|draft was recovered/i);
+  const futureNotice = reopenDraftNotice(editor, [{
+    id: '00000000-0000-4000-8000-000000000021',
+    version: 9,
+    targetPath: '/synthetic/omos.jsonc',
+    baseHash: 'a'.repeat(64),
+  }]);
+  assert.match(futureNotice.message, /inspect-only/);
+  assert.doesNotMatch(futureNotice.message, /\bstale\b/i);
+  assert.equal(BUILD_SKIP_REASON, 'OpenCode manages Build; adding an OMOS queue could register a different agent.');
 });

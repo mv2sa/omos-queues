@@ -3,6 +3,7 @@ import {
   confirmPaste,
   selectQueue, hasPendingEdits,
   draftHasOperations, validateDraftChanges, isPendingMarketplaceQueue,
+  inspectableDraft, recoveryStatus,
 } from './editor-state.js';
 
 // Used by every target-scoped read, including its failure and completion paths.
@@ -66,6 +67,10 @@ export function createDraftController({ request, getState, getId, onStatus = () 
         stored.delete(id);
         return true;
       } catch (error) {
+        if (error?.status === 404 || error?.code === 'DRAFT_NOT_FOUND') {
+          stored.delete(id);
+          return true;
+        }
         if (id === getId()) onStatus(`Stored draft could not be removed. ${error.message}`, true);
         return false;
       }
@@ -90,9 +95,9 @@ export function createDraftController({ request, getState, getId, onStatus = () 
       });
     }
     return enqueue(async () => {
+      stored.add(id);
       try {
         await request('/drafts', draft);
-        stored.add(id);
         if (current(editor, revision, id)) onStatus('Draft stored on server');
         return true;
       } catch (error) {
@@ -193,6 +198,60 @@ export function reloadDisposition(editor, operation) {
   if (operation) return 'busy';
   if (editor?.unknown || editor?.pendingCommit) return 'unknown';
   return editor && hasPendingEdits(editor) ? 'confirm' : 'load';
+}
+
+export function closeDisposition(editor, operation, { hasStoredDraft = false } = {}) {
+  if (operation) return 'busy';
+  if (editor?.unknown || editor?.pendingCommit) return 'unknown';
+  return (editor && hasPendingEdits(editor)) || hasStoredDraft ? 'confirm' : 'close';
+}
+
+export function reopenDraftNotice(editor, drafts) {
+  if (!editor || hasPendingEdits(editor) || editor.unknown || editor.conflict
+    || !Array.isArray(drafts) || !drafts.length) return null;
+  let availableCount = 0;
+  let pendingMarketplaceCount = 0;
+  let inspectOnlyCount = 0;
+  let staleCount = 0;
+  for (const draft of drafts) {
+    if (draft?.targetPath !== editor.target.path) continue;
+    const inspected = inspectableDraft(draft);
+    if (inspected.targetPath !== editor.target.path) continue;
+    const status = recoveryStatus(editor, draft);
+    if (inspected.readOnly || status === 'unsupported-version' || status === 'read-only') {
+      inspectOnlyCount += 1;
+    } else if (inspected.status === 'normalized-edits' && status === 'available') {
+      availableCount += 1;
+    } else if (inspected.status === 'normalized-edits' && status === 'stale-marketplace') {
+      pendingMarketplaceCount += 1;
+    } else {
+      staleCount += 1;
+    }
+  }
+  const count = availableCount + pendingMarketplaceCount + inspectOnlyCount + staleCount;
+  if (!count) return null;
+  const noun = count === 1 ? 'stored draft' : 'stored drafts';
+  const pronoun = count === 1 ? 'it' : 'them';
+  let message;
+  if (availableCount === count) {
+    message = `${count} ${noun} ${count === 1 ? 'matches' : 'match'} this file from an earlier session. Open Drafts to inspect or recover ${pronoun}.`;
+  } else if (availableCount > 0) {
+    message = `${count} ${noun} for this file from an earlier session (${availableCount} ready to recover). Open Drafts to inspect or recover.`;
+  } else if (pendingMarketplaceCount === count) {
+    message = `${count} ${noun} for this file from an earlier session (package verification needed before recovery). Open Drafts to inspect or recheck.`;
+  } else if (inspectOnlyCount === count) {
+    message = `${count} inspect-only ${noun} for this file from an earlier session. Open Drafts to inspect ${pronoun}.`;
+  } else if (staleCount === count) {
+    message = `${count} stale ${noun} for this file from an earlier session. Open Drafts to inspect ${pronoun}.`;
+  } else {
+    const details = [
+      pendingMarketplaceCount ? `${pendingMarketplaceCount} needing package verification` : '',
+      inspectOnlyCount ? `${inspectOnlyCount} inspect-only` : '',
+      staleCount ? `${staleCount} stale` : '',
+    ].filter(Boolean).join(', ');
+    message = `${count} ${noun} for this file from an earlier session (${details}). Open Drafts to inspect.`;
+  }
+  return { count, availableCount, pendingMarketplaceCount, inspectOnlyCount, staleCount, message };
 }
 
 export function confirmPasteWithFeedback(editor, report) {

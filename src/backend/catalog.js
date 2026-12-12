@@ -45,9 +45,10 @@ function sanitizedFailure(error, executable) {
   if (error?.code === 'ENOENT') {
     return `Could not start ${executable}: the executable or working directory was not found.`;
   }
-  if (error?.killed || error?.signal) {
+  if (error?.catalogDeadline) {
     return `The model command was stopped after ${CHILD_TIMEOUT_MS / 1000} seconds.`;
   }
+  if (error?.signal) return `The model command for ${executable} was stopped.`;
   if (typeof error?.code === 'number' || typeof error?.code === 'string') {
     return `The model command for ${executable} failed (exit ${error.code}).`;
   }
@@ -60,6 +61,7 @@ export function createCatalog({
   now = Date.now,
   execFileImpl = execFile,
   logger = () => {},
+  deadlineMs = CHILD_TIMEOUT_MS,
 } = {}) {
   const file = path.join(dataDir, 'models.json');
   let lastGood = null;
@@ -146,7 +148,8 @@ export function createCatalog({
       const options = {
         cwd: settings.modelCwd,
         env: childEnv(settings),
-        timeout: CHILD_TIMEOUT_MS,
+        timeout: deadlineMs,
+        killSignal: 'SIGKILL',
         maxBuffer: CHILD_MAX_BUFFER,
         windowsHide: true,
         encoding: 'utf8',
@@ -159,6 +162,9 @@ export function createCatalog({
           return;
         }
         if (error) {
+          // execFile marks its configured timeout with killed=true and SIGKILL.
+          if (error.killed === true && error.signal === 'SIGKILL'
+            && error.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') error.catalogDeadline = true;
           reject(Object.assign(error, { stdout, stderr }));
           return;
         }
@@ -170,6 +176,7 @@ export function createCatalog({
   }
 
   async function enumerate(record, settings) {
+    let retriedDeadline = false;
     for (let attempt = 1; ; attempt += 1) {
       try {
         const { stdout } = await runOnce(record, settings);
@@ -177,10 +184,14 @@ export function createCatalog({
         if (!flat.length) throw new Error('No provider/model lines returned.');
         return flat;
       } catch (error) {
-        if (error instanceof Cancelled) throw error;
-        const retryable = attempt < 3
-          && PLUGIN_STARTUP.test(`${error?.message ?? ''}\n${error?.stderr ?? ''}`);
-        if (!retryable) throw error;
+        if (error instanceof Cancelled || attempt >= 3) throw error;
+        if (error?.catalogDeadline) {
+          if (retriedDeadline) throw error;
+          retriedDeadline = true;
+        } else if (!Number.isInteger(error?.code) || error.code <= 0 || error.signal || error.killed
+          || !PLUGIN_STARTUP.test(`${error?.message ?? ''}\n${error?.stderr ?? ''}`)) {
+          throw error;
+        }
         await waitForRetry(record, RETRY_DELAY_MS);
         // Fence again after the wait; runOnce also fences before spawning.
         if (fence(record)) throw new Cancelled();
