@@ -158,6 +158,7 @@ function draftNote(text, error = false) {
   ui.draftStatus.textContent = !error && text === 'No pending draft' ? '' : text;
   ui.draftStatus.dataset.error = String(error);
   updateDraftStatus(Boolean(state && hasPendingEdits(state)));
+  if (ui.layout) updateStatus();
 }
 function updateDraftStatus(pending) {
   ui.draftStatus.hidden = !ui.draftStatus.textContent || (!pending && ui.draftStatus.dataset.error !== 'true');
@@ -231,6 +232,7 @@ function updateStatus() {
     ui.closePage.node.title = 'Close';
   } else {
     const showMobileLeave = Boolean(state && (hasPendingEdits(state) || state.unknown || state.pendingCommit || hasStoredDraft));
+    if (!showMobileLeave && document.activeElement === ui.closePage.node) ui.target.node.focus({ preventScroll: true });
     ui.closePage.slot.hidden = !showMobileLeave;
     ui.closePage.node.classList.remove('header-close-button');
     ui.closePageIcon.toggleAttribute('hidden', true);
