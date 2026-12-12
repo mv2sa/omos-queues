@@ -1,10 +1,10 @@
 import { connectHost } from '@openchamber/sdk';
 import {
   applyHostReady, mountButton, mountTextField, mountSearchField, mountList,
-  mountSelect, mountCheckbox, navigationKey,
+  mountSelect, mountCheckbox, mountMenu, navigationKey,
 } from '@openchamber/sdk/ui';
 import {
-  clone, createEditor, createReadyReceiver, isDirty, dirtyGroups, selectQueue, setFilter,
+  clone, pathKey, createEditor, createReadyReceiver, isDirty, dirtyGroups, selectQueue, setFilter,
   replaceModels, movePosition, variantOptions, copyQueue, requestPaste, cancelPaste,
   discardQueueSnapshot, canDiscardSnapshot,
   snapshot, previewBody, acceptPreview, beginCommit, acknowledgeSave, markUnknown, reconcile,
@@ -18,10 +18,13 @@ import {
 import {
   createRequestFence, createOperations, createDraftController, discardEdits, changeSettings,
   beginModelPick, applyModelPick, handlePickerKey, queueActions, createDialogFocus,
-  reloadDisposition, confirmPasteWithFeedback,
+  reloadDisposition, closeDisposition, reopenDraftNotice, confirmPasteWithFeedback,
   completeDialogAction,
   jumpToQueue, actionPresentation, pickerViewport, pickerTabWrap,
 } from './controller.js';
+import {
+  isBuildPrimaryPath, buildQueueExport, parseQueueImport, planQueueImport, applyQueueImport,
+} from './portability.js';
 import { describeTarget } from './target-context.js';
 import { createDraftId } from './draft-id.js';
 import {
@@ -52,6 +55,7 @@ let picker = null;
 let dialogCleanup = [];
 let dialogCancel = null;
 let dialogBack = null;
+let dialogBusy = false;
 let dialogEpoch = 0;
 let navHandles = [];
 let navSignature = '';
@@ -63,8 +67,14 @@ let importReturnFocus = null;
 let viewportFrame = null;
 let documentViewport;
 let hostKeyboard = 0;
+let hostCanClose = true;
 let copyFeedback = null;
 let announcement;
+let lastDraftError = '';
+let reopenDismissedFor = '';
+let noticeSource = '';
+let clipboardBusy = false;
+const clipboardListeners = new Set();
 const queueViews = new Map();
 let favoritesPanel = null;
 let favoriteRenderSignature = '';
@@ -108,13 +118,43 @@ function button(parent, label, onClick, props = {}, handles) {
   handles?.push(handle);
   return { handle, node: control, slot: node };
 }
-function message(text, tone = 'info') {
+function targetNoticeKey() {
+  return state ? `${state.target.path}\u0000${state.baseHash}` : '';
+}
+function updateReopenNotice() {
+  if (!ui.reopenNotice) return;
+  const activeAlert = !ui.notice.hidden && (ui.notice.dataset.tone === 'error' || ui.notice.dataset.tone === 'warning');
+  const notice = activeAlert ? null : reopenDraftNotice(state, drafts);
+  const key = targetNoticeKey();
+  if (!notice || (key && reopenDismissedFor === key)) {
+    ui.reopenNotice.hidden = true;
+    return;
+  }
+  ui.reopenNoticeText.textContent = notice.message;
+  ui.reopenNotice.hidden = false;
+}
+function notifyClipboardListeners() {
+  for (const listener of clipboardListeners) listener();
+}
+async function tryHostClose() {
+  try {
+    await host.close();
+    return true;
+  } catch (error) {
+    message(`Could not close the page. ${error?.message || 'Use OpenChamber’s close control to leave.'}`, 'error');
+    return false;
+  }
+}
+function message(text, tone = 'info', source = '') {
+  noticeSource = text ? source : '';
   ui.notice.textContent = text;
   ui.notice.dataset.tone = tone;
   ui.notice.setAttribute('role', tone === 'error' ? 'alert' : 'status');
   ui.notice.hidden = !text;
+  updateReopenNotice();
 }
 function draftNote(text, error = false) {
+  lastDraftError = error ? text : '';
   ui.draftStatus.textContent = !error && text === 'No pending draft' ? '' : text;
   ui.draftStatus.dataset.error = String(error);
   updateDraftStatus(Boolean(state && hasPendingEdits(state)));
@@ -142,6 +182,7 @@ function flushDraft() {
   return draftController.persist();
 }
 function edited({ rebuild = false, focus, groupId } = {}) {
+  if (noticeSource === 'leave-ready') message('');
   if (rebuild) renderRows(focus, groupId);
   updateNavMarks();
   updateStatus();
@@ -170,9 +211,37 @@ function updateStatus() {
   ui.check.slot.hidden = !state?.unknown;
   ui.check.handle.update({ disabled: Boolean(operation), loading: operation === 'reconcile' });
   ui.settings.node.disabled = Boolean(operation) && operation !== 'load';
+  const canExport = Boolean(state) && !editingLocked() && !operation;
+  const canImport = canExport && !state.unknown && !state.conflict;
+  ui.jsonMenu.update({
+    items: [
+      { id: 'export', label: 'Export JSON', disabled: !canExport },
+      { id: 'import', label: 'Import JSON', disabled: !canImport },
+    ],
+  });
+  ui.jsonMenuButton.disabled = !canExport;
+  const hasStoredDraft = draftController.hasStored(draftId);
+  const closeAction = closeDisposition(state, operation, { hasStoredDraft });
+  if (hostCanClose) {
+    ui.closePage.slot.hidden = false;
+    ui.closePage.node.classList.add('header-close-button');
+    ui.closePageIcon.toggleAttribute('hidden', false);
+    ui.closePage.handle.update({ label: '', disabled: closeAction === 'busy' });
+    ui.closePage.node.setAttribute('aria-label', 'Close page');
+    ui.closePage.node.title = 'Close';
+  } else {
+    const showMobileLeave = Boolean(state && (hasPendingEdits(state) || state.unknown || state.pendingCommit || hasStoredDraft));
+    ui.closePage.slot.hidden = !showMobileLeave;
+    ui.closePage.node.classList.remove('header-close-button');
+    ui.closePageIcon.toggleAttribute('hidden', true);
+    ui.closePage.handle.update({ label: 'Leave', disabled: closeAction === 'busy' });
+    ui.closePage.node.setAttribute('aria-label', 'Leave with unsaved changes');
+    ui.closePage.node.title = 'Leave';
+  }
   ui.recovery.slot.hidden = drafts.length === 0;
   ui.recovery.handle.update({ label: `Drafts (${drafts.length})`, disabled: Boolean(operation) });
   ui.footer.hidden = !state;
+  updateReopenNotice();
   updateQueueActions();
   marketplacePanel?.update();
 }
@@ -801,6 +870,7 @@ async function load() {
   // Only startup and confirmed reload/settings transitions call this method.
   // An unknown token must first settle through reconcile or settings rotation.
   if (state?.unknown || state?.pendingCommit) return;
+  reopenDismissedFor = '';
   const sequence = requests.begin();
   const task = operations.begin('load');
   ui.loadState.hidden = false;
@@ -811,11 +881,12 @@ async function load() {
   void requests.run(sequence, () => api('/settings'), {
     success(result) {
       settings = result.settings;
+      if (noticeSource === 'settings-error') message('');
       updateTarget();
     },
     failure(error) {
       updateTarget();
-      message(`Server settings could not be loaded. ${error.message}`, 'error');
+      message(`Server settings could not be loaded. ${error.message}`, 'error', 'settings-error');
     },
   });
   void loadCatalog(false, sequence);
@@ -825,6 +896,7 @@ async function load() {
       const previous = state;
       state = createEditor(config);
       if (previous) { selectQueue(state, previous.selectedId); state.filter = previous.filter; state.clipboard = previous.clipboard; }
+      if (noticeSource === 'load-error') message('');
       updateTarget();
       ui.loadState.hidden = true;
       ui.layout.hidden = false;
@@ -840,7 +912,7 @@ async function load() {
       } else {
         ui.loadState.hidden = true;
         state.conflict = { unreadable: true };
-        message(`The file could not be read. ${error.message} Existing drafts are retained. Resolve the error or discard and reload.`, 'error');
+        message(`The file could not be read. ${error.message} Existing drafts are retained. Resolve the error or discard and reload.`, 'error', 'load-error');
       }
     },
     finished() { operations.finish(task); updateStatus(); },
@@ -876,7 +948,7 @@ function openDialog(title, body, { documentMode = false } = {}) {
   const epoch = dialogEpoch;
   queueMicrotask(() => {
     if (ui.dialog.open && dialogEpoch === epoch && (documentMode || document.activeElement === ui.dialog)) {
-      const focus = (documentMode && ui.dialogBody.querySelector('.diff'))
+      const focus = (documentMode && ui.dialogBody.querySelector('.diff, .export-json-field, .import-preview-scroll'))
         || [...ui.dialog.querySelectorAll('input, textarea, button')].find(node => !node.disabled && node.getClientRects().length);
       focus?.focus({ preventScroll: true });
     }
@@ -886,10 +958,14 @@ function openDialog(title, body, { documentMode = false } = {}) {
 function dialogButton(label, action, props) {
   return button(ui.dialogActions, label, action, props, dialogCleanup);
 }
+function dialogDismissBlocked() {
+  return dialogBusy || operation === 'commit' || operation === 'settings' || operation === 'discard';
+}
 function closeDialog(restore = true, acknowledged = false) {
-  if (!acknowledged && (operation === 'commit' || operation === 'settings')) return;
+  if (!acknowledged && dialogDismissBlocked()) return;
   closeFavoriteImport(false);
   dialogEpoch += 1;
+  dialogBusy = false;
   dialogCancel?.(); dialogCancel = null;
   dialogBack = null;
   dialogCleanup.forEach(handle => handle.dispose()); dialogCleanup = [];
@@ -1079,8 +1155,519 @@ function requestReload() {
     });
   } else void load();
 }
-function openDrafts({ focusDraft, scrollTop = 0 } = {}) {
+function formatModelSummary(models) {
+  return models.map(item => (item.variant ? `${item.id} (${item.variant})` : item.id)).join(', ');
+}
+function openExportDialog() {
+  if (!state || editingLocked() || operation) return;
+  let exported;
+  try { exported = buildQueueExport(state); }
+  catch (error) { message(error.message, 'error'); return; }
+  const summary = exported.queueCount
+    ? `${exported.queueCount} editable ${exported.queueCount === 1 ? 'queue' : 'queues'}${exported.includesUnsaved ? ' · Includes unsaved local edits' : ' · Matches loaded file'}. Contains queue paths and model positions only.`
+    : 'No editable model queues in this file. The JSON below contains an empty queue list.';
+  const context = openDialog('Export queues JSON', summary, { documentMode: true });
+  dialogFocus.origin = ui.jsonMenuButton;
+  if (exported.omittedReadOnly.length) {
+    const details = el('details', 'ui-help export-omitted');
+    details.append(el('summary', '', `${exported.omittedReadOnly.length} omitted ${exported.omittedReadOnly.length === 1 ? 'queue' : 'queues'}`));
+    const list = el('ul', 'portability-list');
+    for (const item of exported.omittedReadOnly) {
+      const row = el('li');
+      row.append(el('strong', '', item.label), el('span', 'muted', ` — ${item.reason}`));
+      list.append(row);
+    }
+    details.append(list);
+    context.append(details);
+  }
+  if (exported.exceedsImportLimit) {
+    const warn = el('p', 'status-box document-warning', 'This export exceeds the 256 KiB / 1,000-queue import limit and cannot be re-imported as a single payload.');
+    warn.dataset.tone = 'warning';
+    context.append(warn);
+  } else if (exported.displayMode === 'compact') {
+    context.append(el('p', 'document-note muted', 'Showing compact JSON so the text below stays within the 256 KiB import limit.'));
+  }
+  if (exported.clipboardMode === 'compact') {
+    context.append(el('p', 'document-note muted', 'Formatted JSON exceeds the 32,000-character host clipboard limit. Copy JSON copies compact JSON; use Select all below for the displayed text.'));
+  } else if (exported.clipboardMode === 'manual-only') {
+    context.append(el('p', 'document-note muted', 'This export exceeds the 32,000-character host clipboard limit. Use Select all and copy manually.'));
+  }
+  const feedback = el('p', 'export-feedback muted');
+  feedback.setAttribute('role', 'status');
+  feedback.hidden = !clipboardBusy;
+  if (clipboardBusy) feedback.textContent = 'Copying to clipboard…';
+  context.append(feedback);
+  const textarea = el('textarea', 'export-json-field');
+  textarea.readOnly = true;
+  textarea.dir = 'ltr';
+  textarea.spellcheck = false;
+  textarea.value = exported.displayJson;
+  textarea.setAttribute('aria-label', 'Exported queues JSON');
+  ui.dialogBody.append(textarea);
+  dialogButton('Close', () => closeDialog());
+  dialogButton('Select all', () => {
+    textarea.focus();
+    textarea.select();
+    ui.dialogError.hidden = true;
+    feedback.textContent = 'All JSON selected. Copy it with your keyboard or context menu.';
+    feedback.hidden = false;
+  });
+  const copyBtn = dialogButton('Copy JSON', async () => {
+    if (clipboardBusy || !exported.clipboardText) return;
+    const requestedDialog = dialogEpoch;
+    ui.dialogError.hidden = true;
+    clipboardBusy = true;
+    notifyClipboardListeners();
+    try {
+      await host.writeClipboard(exported.clipboardText);
+      if (ui.dialog.open && dialogEpoch === requestedDialog) {
+        feedback.textContent = exported.clipboardMode === 'compact' ? 'Copied compact JSON to clipboard.' : 'Copied JSON to clipboard.';
+        feedback.hidden = false;
+      }
+    } catch (error) {
+      if (ui.dialog.open && dialogEpoch === requestedDialog) {
+        feedback.hidden = true;
+        dialogError(`Clipboard copy failed. ${error?.message || 'Use Select all to copy manually.'}`);
+      }
+    } finally {
+      clipboardBusy = false;
+      notifyClipboardListeners();
+    }
+  }, { variant: 'default', disabled: exported.clipboardMode === 'manual-only' || clipboardBusy, loading: clipboardBusy });
+  const syncClipboardButton = () => {
+    copyBtn.handle.update({
+      disabled: exported.clipboardMode === 'manual-only' || clipboardBusy,
+      loading: clipboardBusy,
+    });
+    if (clipboardBusy && ui.dialogError.hidden) {
+      feedback.textContent = 'Copying to clipboard…';
+      feedback.hidden = false;
+    } else if (!clipboardBusy && feedback.textContent === 'Copying to clipboard…') {
+      feedback.hidden = true;
+    }
+  };
+  clipboardListeners.add(syncClipboardButton);
+  dialogCleanup.push({ dispose() { clipboardListeners.delete(syncClipboardButton); } });
+}
+function openImportDialog(initialText = '') {
+  if (!state || editingLocked() || operation || state.unknown || state.conflict) return;
+  const wasOpen = ui.dialog.open;
+  openDialog('Import queues JSON', 'Paste an exported queues JSON payload. Matching queues will be previewed before anything is staged into your draft.');
+  if (!wasOpen) dialogFocus.origin = ui.jsonMenuButton;
+  let rawText = initialText;
+  const field = mountTextField(ui.dialogBody, {
+    label: 'Exported queues JSON',
+    value: rawText,
+    multiline: true,
+    rows: 10,
+    mono: true,
+    placeholder: '{\n  "format": "omos-queues-export",\n  "version": 1,\n  "queues": []\n}',
+    onChange: next => { rawText = next; ui.dialogError.hidden = true; },
+  });
+  dialogCleanup.push(field);
+  const textarea = ui.dialogBody.querySelector('textarea');
+  if (textarea) { textarea.dir = 'ltr'; textarea.spellcheck = false; }
+  dialogButton('Cancel', () => closeDialog());
+  dialogButton('Preview import', () => {
+    if (!state || editingLocked() || operation || state.unknown || state.conflict) {
+      dialogError('Import preview is unavailable while another operation or file conflict is active.');
+      return;
+    }
+    try {
+      const parsed = parseQueueImport(rawText);
+      const plan = planQueueImport(state, parsed);
+      openImportPreview(plan, rawText);
+    } catch (error) {
+      dialogError(error);
+      textarea?.focus();
+    }
+  }, { variant: 'default' });
+  textarea?.focus();
+}
+function openImportPreview(plan, rawText) {
+  const parts = [
+    plan.updates.length ? `${plan.updates.length} to update` : '',
+    plan.primaryCreations.length ? `${plan.primaryCreations.length} Orchestrator ${plan.primaryCreations.length === 1 ? 'override' : 'overrides'} to stage` : '',
+    plan.unchanged.length ? `${plan.unchanged.length} unchanged` : '',
+    plan.skipped.length ? `${plan.skipped.length} skipped` : '',
+  ].filter(Boolean);
+  const summary = parts.join(' · ') || '0 queues in import';
+  const context = openDialog('Preview queue import', summary, { documentMode: true });
+  dialogBack = () => openImportDialog(rawText);
+  if (plan.transactionLimitReason) {
+    const blocked = el('p', 'status-box document-warning', plan.transactionLimitReason);
+    blocked.dataset.tone = 'error';
+    blocked.setAttribute('role', 'alert');
+    context.append(blocked);
+  }
+  if (plan.overwrittenDirtyCount > 0) {
+    const warn = el('p', 'status-box document-warning',
+      `${plan.overwrittenDirtyCount} ${plan.overwrittenDirtyCount === 1 ? 'queue has' : 'queues have'} unsaved local edits that will be overwritten in your draft.`);
+    warn.dataset.tone = 'warning';
+    context.append(warn);
+  }
+  if (!plan.transactionLimitReason && plan.exceedsDraftStorageLimit) {
+    const draftWarn = el('p', 'status-box document-warning',
+      'The resulting draft exceeds the 64 KiB server draft limit and cannot be stored on the server if you leave before saving. Review and save immediately after staging.');
+    draftWarn.dataset.tone = 'warning';
+    context.append(draftWarn);
+  }
+  if (plan.primaryCreations.length > 0) {
+    const notice = primaryReviewNotice({ primaryCreations: plan.primaryCreations });
+    if (notice) context.append(el('p', 'document-note', notice));
+  }
+  context.append(el('p', 'document-note muted', plan.applicableCount && !plan.transactionLimitReason
+    ? 'Staging updates your local draft only. Review and save to write the global OMOS file.'
+    : plan.transactionLimitReason
+      ? 'This import cannot be staged until total pending changes stay within the save transaction limits.'
+      : 'No queues in this import can be staged for the current file.'));
+
+  const labelCounts = new Map();
+  const seenLabelPaths = new Set();
+  for (const group of (state?.groups || [])) {
+    if (isBuildPrimaryPath(group.path)) continue;
+    const key = pathKey(group.path);
+    seenLabelPaths.add(key);
+    const label = group.label || group.name || key;
+    labelCounts.set(label, (labelCounts.get(label) || 0) + 1);
+  }
+  for (const item of [...plan.updates, ...plan.primaryCreations, ...plan.skipped, ...plan.unchanged]) {
+    const key = Array.isArray(item.path) ? pathKey(item.path) : null;
+    if (key && seenLabelPaths.has(key)) continue;
+    if (key) seenLabelPaths.add(key);
+    labelCounts.set(item.label, (labelCounts.get(item.label) || 0) + 1);
+  }
+  const appendDestination = (parent, item) => {
+    parent.append(el('strong', '', item.label));
+    if (labelCounts.get(item.label) > 1 && Array.isArray(item.path)) {
+      const code = el('code', 'portability-path', item.path.join('.'));
+      code.dir = 'ltr';
+      parent.append(' ', code);
+    }
+  };
+
+  const scroll = el('div', 'import-preview-scroll');
+  scroll.tabIndex = 0;
+  scroll.setAttribute('aria-label', 'Import preview details');
+
+  const addSection = (title, items, renderItem, { collapsible = false } = {}) => {
+    if (!items.length) return;
+    if (collapsible) {
+      const details = el('details', 'ui-help import-section');
+      details.append(el('summary', '', `${title} (${items.length})`));
+      const list = el('ul', 'portability-list');
+      for (const item of items) list.append(renderItem(item));
+      details.append(list);
+      scroll.append(details);
+      return;
+    }
+    const section = el('section', 'import-section');
+    section.append(el('h3', 'import-section-title', `${title} (${items.length})`));
+    const list = el('ul', 'portability-list');
+    for (const item of items) list.append(renderItem(item));
+    section.append(list);
+    scroll.append(section);
+  };
+
+  addSection('Updates', plan.updates, item => {
+    const li = el('li', 'portability-item');
+    const head = el('div', 'portability-item-head');
+    appendDestination(head, item);
+    head.append(el('span', 'muted', ` · ${item.beforeCount} → ${item.afterCount} ${item.afterCount === 1 ? 'position' : 'positions'}`));
+    if (item.overwritesDirty) head.append(el('span', 'portability-dirty-tag', 'Overwrites unsaved edits'));
+    li.append(head);
+    const diffBox = el('div', 'portability-model-diff');
+    if (Array.isArray(item.beforeModels) && item.beforeModels.length) {
+      const beforeRow = el('div', 'portability-model-line');
+      const beforeCode = el('code', '', formatModelSummary(item.beforeModels));
+      beforeCode.dir = 'ltr';
+      beforeRow.append(el('span', 'muted', 'Current: '), beforeCode);
+      diffBox.append(beforeRow);
+    }
+    const afterRow = el('div', 'portability-model-line');
+    const afterCode = el('code', '', formatModelSummary(item.models));
+    afterCode.dir = 'ltr';
+    afterRow.append(el('span', 'muted', 'Incoming: '), afterCode);
+    diffBox.append(afterRow);
+    li.append(diffBox);
+    return li;
+  });
+
+  addSection('Staged Orchestrator overrides', plan.primaryCreations, item => {
+    const li = el('li', 'portability-item');
+    const head = el('div', 'portability-item-head');
+    appendDestination(head, item);
+    head.append(el('span', 'muted', ` · ${item.afterCount} ${item.afterCount === 1 ? 'position' : 'positions'} (new preset default)`));
+    li.append(head);
+    const diffBox = el('div', 'portability-model-diff');
+    const afterRow = el('div', 'portability-model-line');
+    const afterCode = el('code', '', formatModelSummary(item.models));
+    afterCode.dir = 'ltr';
+    afterRow.append(el('span', 'muted', 'Incoming: '), afterCode);
+    diffBox.append(afterRow);
+    li.append(diffBox);
+    return li;
+  });
+
+  addSection('Skipped', plan.skipped, item => {
+    const li = el('li', 'portability-item');
+    appendDestination(li, item);
+    li.append(el('span', 'muted', ` — ${item.reason}`));
+    return li;
+  });
+
+  addSection('Unchanged', plan.unchanged, item => {
+    const li = el('li', 'portability-item');
+    appendDestination(li, item);
+    li.append(el('span', 'muted', ` · ${item.count} ${item.count === 1 ? 'position' : 'positions'}`));
+    return li;
+  }, { collapsible: plan.updates.length + plan.primaryCreations.length + plan.skipped.length > 0 });
+
+  if (!plan.updates.length && !plan.primaryCreations.length && !plan.unchanged.length && !plan.skipped.length) {
+    scroll.append(el('p', 'muted', 'The import payload contains an empty queue list.'));
+  }
+
+  ui.dialogBody.append(scroll);
+  dialogButton('Back', () => openImportDialog(rawText));
+  dialogButton('Cancel', () => closeDialog());
+  dialogButton(
+    `Stage ${plan.applicableCount} ${plan.applicableCount === 1 ? 'change' : 'changes'}`,
+    () => {
+      if (!state || editingLocked() || operation) {
+        dialogError('Import staging is unavailable while another operation is running.');
+        return;
+      }
+      try {
+        const result = applyQueueImport(state, plan);
+        closeDialog();
+        renderPresentation();
+        edited();
+        const total = result.updatedCount + result.primaryCreatedCount;
+        announceEditorStatus(`Staged ${total} imported ${total === 1 ? 'queue' : 'queues'} in the draft. The saved file is unchanged.`);
+      } catch (error) {
+        dialogError(error);
+      }
+    },
+    { intent: 'positive', disabled: plan.applicableCount === 0 || Boolean(plan.transactionLimitReason) },
+  );
+}
+function requestClose() {
+  if (noticeSource === 'leave-ready') message('');
+  const hasStoredDraft = draftController.hasStored(draftId);
+  const action = closeDisposition(state, operation, { hasStoredDraft });
+  if (action === 'busy') return;
+  if (action === 'close') {
+    if (hostCanClose) void tryHostClose();
+    return;
+  }
+  if (action === 'unknown') {
+    if (hostCanClose) {
+      openDialog('Save outcome is still unknown', 'The last save did not confirm whether the global OMOS file changed. Run Check file outcome first if you want to verify it now. Stored recovery drafts remain on the server.');
+      dialogButton('Stay', () => closeDialog());
+      dialogButton('Close anyway', () => { closeDialog(false, true); void tryHostClose(); }, { variant: 'destructive' });
+    } else {
+      openDialog('Save outcome is still unknown', 'The last save did not confirm whether the global OMOS file changed. Run Check file outcome first if you want to verify it now. Stored recovery drafts remain intact on the server; tap OpenChamber’s close button above when you are ready to leave.');
+      dialogButton('Stay', () => closeDialog());
+    }
+    return;
+  }
+  const hasLocalEdits = Boolean(state && hasPendingEdits(state));
+  if (!hasLocalEdits && hasStoredDraft) {
+    openDialog('Stored draft remains on server', 'Local edits are cleared, but a stored draft remains on the server.');
+    const requestedDialog = dialogEpoch;
+    const controls = [];
+    const setBusy = busy => {
+      dialogBusy = busy;
+      for (const control of controls) control.node.disabled = busy;
+    };
+    const stayBtn = dialogButton('Stay', () => closeDialog());
+    controls.push(stayBtn);
+    if (hostCanClose) {
+      controls.push(dialogButton('Close anyway', () => { closeDialog(false, true); void tryHostClose(); }, { variant: 'destructive' }));
+    }
+    const retryBtn = dialogButton('Retry draft deletion', async () => {
+      if (dialogBusy || operation) return;
+      setBusy(true);
+      retryBtn.handle.update({ loading: true });
+      const task = operations.begin('discard');
+      try {
+        await draftController.remove(draftId);
+      } finally {
+        operations.finish(task);
+        if (ui.dialog.open && dialogEpoch === requestedDialog) {
+          retryBtn.handle.update({ loading: false });
+          setBusy(false);
+        } else {
+          dialogBusy = false;
+        }
+      }
+      if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
+      if (draftController.hasStored(draftId)) {
+        if (noticeSource === 'leave-ready') message('');
+        dialogError(lastDraftError || (hostCanClose
+          ? 'The stored server draft could not be deleted. Retry deletion or close anyway.'
+          : 'The stored server draft could not be deleted. Retry deletion or tap OpenChamber’s close button above to leave.'));
+        return;
+      }
+      updateStatus();
+      if (hostCanClose) {
+        closeDialog(false, true);
+        void tryHostClose();
+      } else {
+        closeDialog(true, true);
+        message("Unsaved changes discarded. Tap OpenChamber's close button above to leave.", 'info', 'leave-ready');
+      }
+    }, { variant: 'destructive' });
+    controls.push(retryBtn);
+    return;
+  }
+  const dirty = dirtyGroups(state).length;
+  const selections = marketplaceSelectionCount(state);
+  const summary = [
+    dirty ? `${dirty} ${dirty === 1 ? 'queue' : 'queues'} changed` : '',
+    selections ? `${selections} ${selections === 1 ? 'preset selection' : 'preset selections'} staged` : '',
+  ].filter(Boolean).join(' and ') || 'Unsaved changes';
+  openDialog('Leave with unsaved changes?', `${summary}. These edits are not saved to the global OMOS file yet.`);
+  const requestedDialog = dialogEpoch;
+  const controls = [];
+  const setBusy = busy => {
+    dialogBusy = busy;
+    for (const control of controls) {
+      if (busy || !control.slot.hidden) control.node.disabled = busy;
+    }
+  };
+  const stayBtn = dialogButton('Stay and keep editing', () => closeDialog());
+  controls.push(stayBtn);
+  let closeAnywayBtn = null;
+  if (hostCanClose) {
+    closeAnywayBtn = dialogButton('Close anyway', () => { closeDialog(false, true); void tryHostClose(); }, { variant: 'destructive' });
+    closeAnywayBtn.slot.hidden = true;
+    controls.push(closeAnywayBtn);
+  }
+  const keepBtn = dialogButton(hostCanClose ? 'Keep draft & close' : 'Keep draft', async () => {
+    if (dialogBusy || operation || !state || !hasPendingEdits(state)) return;
+    const fence = {
+      editor: state,
+      id: draftId,
+      revision: state.revision,
+      baseHash: state.baseHash,
+      generation: state.target.generation,
+    };
+    setBusy(true);
+    keepBtn.handle.update({ loading: true });
+    let ok = false;
+    try {
+      ok = await draftController.persist();
+    } finally {
+      if (ui.dialog.open && dialogEpoch === requestedDialog) {
+        keepBtn.handle.update({ loading: false });
+        setBusy(false);
+      } else {
+        dialogBusy = false;
+      }
+    }
+    if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
+    if (!ok) {
+      dialogError(lastDraftError || (hostCanClose
+        ? 'The draft could not be stored on the server. Stay to fix or save your edits, or close anyway.'
+        : 'The draft could not be stored on the server. Stay to fix or save your edits, or tap OpenChamber’s close button above to leave without storing it.'));
+      if (closeAnywayBtn) { closeAnywayBtn.slot.hidden = false; closeAnywayBtn.node.disabled = false; }
+      return;
+    }
+    const stillSame = state === fence.editor && draftId === fence.id && state.revision === fence.revision
+      && state.baseHash === fence.baseHash && state.target.generation === fence.generation
+      && !state.unknown && !state.pendingCommit;
+    if (!stillSame) {
+      dialogError('The draft changed while saving. Review your changes or try again.');
+      return;
+    }
+    if (hostCanClose) {
+      closeDialog(false, true);
+      void tryHostClose();
+    } else {
+      closeDialog(true, true);
+      message("Draft stored on server. Tap OpenChamber's close button above to leave.", 'info', 'leave-ready');
+    }
+  }, { variant: 'default' });
+  controls.push(keepBtn);
+  const discardBtn = dialogButton(hostCanClose ? 'Discard & close' : 'Discard edits', async () => {
+    if (dialogBusy || operation) return;
+    setBusy(true);
+    discardBtn.handle.update({ loading: true });
+    let applied = false;
+    try {
+      if (state && hasPendingEdits(state)) {
+        const discarded = snapshot(state);
+        let afterDiscard;
+        applied = await discardEdits({
+          drafts: draftController,
+          operations,
+          stillCurrent: () => canDiscardSnapshot(state, discarded),
+          apply() {
+            for (const group of [...state.groups]) {
+              if (isPendingPrimaryQueue(group)) discardPrimaryCreation(state, group.id);
+              else if (isDirty(group) && !isPendingMarketplaceQueue(group)) replaceModels(state, group.id, group.original);
+            }
+            if (state.marketplace) discardMarketplaceStages(state);
+            closePicker(false); renderPresentation(); updateStatus();
+            afterDiscard = snapshot(state);
+          },
+          afterIsCurrent: () => canDiscardSnapshot(state, afterDiscard),
+        });
+      } else if (draftController.hasStored(draftId)) {
+        const task = operations.begin('discard');
+        try {
+          await draftController.remove(draftId);
+          applied = true;
+        } finally {
+          operations.finish(task);
+        }
+      } else {
+        applied = true;
+      }
+    } finally {
+      if (ui.dialog.open && dialogEpoch === requestedDialog) {
+        discardBtn.handle.update({ loading: false });
+        setBusy(false);
+      } else {
+        dialogBusy = false;
+      }
+    }
+    if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
+    if (!applied) {
+      if (noticeSource === 'leave-ready') message('');
+      closeDialog(true, true);
+      message('The draft changed while preparing to close. Newer edits were kept.', 'warning');
+      return;
+    }
+    if (draftController.hasStored(draftId)) {
+      if (noticeSource === 'leave-ready') message('');
+      updateStatus();
+      keepBtn.slot.hidden = true;
+      keepBtn.node.disabled = true;
+      discardBtn.handle.update({ label: 'Retry draft deletion' });
+      dialogError(lastDraftError || (hostCanClose
+        ? 'Local edits were cleared, but the stored server draft could not be deleted. Retry deletion or close anyway.'
+        : 'Local edits were cleared, but the stored server draft could not be deleted. Retry deletion or tap OpenChamber’s close button above to leave.'));
+      if (closeAnywayBtn) { closeAnywayBtn.slot.hidden = false; closeAnywayBtn.node.disabled = false; }
+      return;
+    }
+    updateStatus();
+    if (hostCanClose) {
+      closeDialog(false, true);
+      void tryHostClose();
+    } else {
+      closeDialog(true, true);
+      message("Unsaved changes discarded. Tap OpenChamber's close button above to leave.", 'info', 'leave-ready');
+    }
+  }, { variant: 'destructive' });
+  controls.push(discardBtn);
+}
+function openDrafts({ focusDraft, scrollTop = 0, returnFocus } = {}) {
+  reopenDismissedFor = targetNoticeKey();
+  updateReopenNotice();
   openDialog('Stored drafts', 'Stored on this server, separate from the OMOS file.');
+  if (returnFocus) dialogFocus.origin = returnFocus;
   let focusInspect;
   if (!drafts.length) ui.dialogBody.append(el('p', 'muted', 'No stored drafts.'));
   for (const draft of drafts) {
@@ -1273,10 +1860,48 @@ function mount() {
   ui.target.node.prepend(ui.scope); ui.target.node.append(disclosure);
   const headerActions = slot(header, 'header-actions');
   ui.recovery = button(headerActions, 'Drafts', openDrafts, { variant: 'ghost' }); ui.recovery.slot.hidden = true;
+  ui.jsonMenuSlot = slot(headerActions, 'button-slot header-menu');
+  ui.jsonMenu = mountMenu(ui.jsonMenuSlot, {
+    label: 'JSON',
+    variant: 'ghost',
+    size: 'sm',
+    items: [
+      { id: 'export', label: 'Export JSON', disabled: true },
+      { id: 'import', label: 'Import JSON', disabled: true },
+    ],
+    onSelect: id => {
+      if (id === 'export') openExportDialog();
+      else if (id === 'import') openImportDialog();
+    },
+  });
+  ui.jsonMenuButton = ui.jsonMenuSlot.querySelector('button');
+  ui.jsonMenuButton.setAttribute('aria-label', 'Export or import queues JSON');
+  ui.jsonMenuButton.disabled = true;
   ui.reload = button(headerActions, 'Reload', requestReload, { variant: 'ghost' });
   ui.reload.node.setAttribute('aria-label', 'Reload file');
   ui.settings = button(headerActions, 'Settings', openSettings, { variant: 'ghost' });
+  ui.closePage = button(headerActions, '', requestClose, { variant: 'ghost' });
+  ui.closePage.node.classList.add('header-close-button');
+  ui.closePage.node.dataset.headerAction = 'close';
+  ui.closePage.node.setAttribute('aria-label', 'Close page');
+  ui.closePage.node.title = 'Close';
+  ui.closePageIcon = iconPath('M6 6l12 12 M18 6l-12 12');
+  ui.closePage.node.prepend(ui.closePageIcon);
   ui.notice = el('div', 'status-box page-notice'); ui.notice.hidden = true; ui.notice.setAttribute('role', 'status');
+  ui.reopenNotice = el('div', 'status-box reopen-draft-notice');
+  ui.reopenNotice.dataset.tone = 'info';
+  ui.reopenNotice.setAttribute('role', 'status');
+  ui.reopenNotice.hidden = true;
+  ui.reopenNoticeText = el('span', 'reopen-draft-text');
+  const reopenActions = slot(ui.reopenNotice, 'inline-actions reopen-draft-actions');
+  button(reopenActions, 'Open Drafts', () => openDrafts({ returnFocus: ui.recovery.node }), { variant: 'ghost' });
+  button(reopenActions, 'Dismiss', () => {
+    const nextFocus = !ui.recovery.slot.hidden && !ui.recovery.node.disabled ? ui.recovery.node : ui.target.node;
+    nextFocus?.focus({ preventScroll: true });
+    reopenDismissedFor = targetNoticeKey();
+    updateReopenNotice();
+  }, { variant: 'ghost' });
+  ui.reopenNotice.prepend(ui.reopenNoticeText);
   ui.loadState = el('section', 'load-state');
   ui.loadText = el('p', '', 'Loading global queues'); ui.loadText.setAttribute('role', 'status');
   ui.loadState.append(ui.loadText);
@@ -1414,10 +2039,10 @@ function mount() {
   ui.dialogError = el('p', 'status-box'); ui.dialogError.dataset.tone = 'error'; ui.dialogError.setAttribute('role', 'alert'); ui.dialogError.hidden = true;
   ui.dialogActions = el('footer', 'dialog-actions');
   ui.dialog.append(dialogHeader, ui.dialogBody, ui.dialogError, ui.dialogActions);
-  ui.dialog.addEventListener('cancel', event => { event.preventDefault(); if (dialogBack) dialogBack(); else closeDialog(); });
+  ui.dialog.addEventListener('cancel', event => { event.preventDefault(); if (dialogDismissBlocked()) return; if (dialogBack) dialogBack(); else closeDialog(); });
   ui.favoriteImportDialog = el('dialog', 'editor-dialog favorite-import-dialog');
   ui.favoriteImportDialog.addEventListener('cancel', event => { event.preventDefault(); closeFavoriteImport(); });
-  app.append(header, ui.notice, ui.loadState, ui.layout, ui.footer, ui.picker, ui.dialog, ui.favoriteImportDialog);
+  app.append(header, ui.notice, ui.reopenNotice, ui.loadState, ui.layout, ui.footer, ui.picker, ui.dialog, ui.favoriteImportDialog);
   if (typeof ResizeObserver === 'function') {
     const sizes = new ResizeObserver(() => {
       app.style.setProperty('--page-header-height', `${header.getBoundingClientRect().height}px`);
@@ -1436,8 +2061,21 @@ function mount() {
 host.onReady(createReadyReceiver(ready => {
   applyHostReady(ready, document.documentElement);
   hostKeyboard = Number.isFinite(ready.device?.keyboard) ? ready.device.keyboard : 0;
+  hostCanClose = !['phone', 'tablet'].includes(ready.device?.formFactor);
+  if (ui.layout) updateStatus();
   scheduleFullViewport();
 }, mount));
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'hidden') return;
+  if (editingLocked()) void draftController.drain();
+  else if (state && hasPendingEdits(state)) void flushDraft();
+});
+window.addEventListener('beforeunload', event => {
+  if (state && (hasPendingEdits(state) || state.unknown || state.pendingCommit)) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
 window.addEventListener('pagehide', () => {
   clearCopyFeedback();
   clearEditorAnnouncement();

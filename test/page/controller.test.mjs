@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   createRequestFence, createOperations, createDraftController, discardEdits, changeSettings,
   beginModelPick, applyModelPick, handlePickerKey, queueActions, createDialogFocus,
-  reloadDisposition, confirmPasteWithFeedback,
+  reloadDisposition, closeDisposition, reopenDraftNotice, confirmPasteWithFeedback,
   completeDialogAction,
 } from '../../src/page/controller.js';
 import {
@@ -369,4 +369,168 @@ test('an async discard completion cannot steal focus ownership from a newer sett
   assert.equal(focus.origin, newerOrigin); assert.equal(restored, undefined);
   completeDialogAction(focus, { origin: oldOrigin, closedEpoch: 2, currentEpoch: 3, isOpen: true, reopensDialog: true });
   assert.equal(focus.origin, oldOrigin);
+});
+
+test('closeDisposition gates unsaved edits, stored leftover drafts, unknown outcomes, and every active operation', () => {
+  const editor = fixture();
+  assert.equal(closeDisposition(null, ''), 'close');
+  assert.equal(closeDisposition(editor, ''), 'close');
+  assert.equal(closeDisposition(editor, '', { hasStoredDraft: true }), 'confirm');
+  for (const activeOp of ['load', 'preview', 'discard', 'reconcile', 'commit', 'settings', 'draft-delete']) {
+    assert.equal(closeDisposition(editor, activeOp), 'busy', `expected busy for ${activeOp}`);
+  }
+  changed(editor);
+  assert.equal(closeDisposition(editor, ''), 'confirm');
+  assert.equal(closeDisposition(editor, 'preview'), 'busy');
+  assert.equal(closeDisposition(editor, 'commit'), 'busy');
+  editor.pendingCommit = { saved: snapshot(editor) };
+  assert.equal(closeDisposition(editor, ''), 'unknown');
+  editor.pendingCommit = null;
+  editor.unknown = { saved: snapshot(editor) };
+  assert.equal(closeDisposition(editor, ''), 'unknown');
+  assert.equal(closeDisposition(editor, 'settings'), 'busy');
+});
+
+test('ambiguous draft POST still tracks stored state for DELETE, and 404/DRAFT_NOT_FOUND confirms deletion', async () => {
+  const editor = fixture(); changed(editor);
+  let mode = 'post-timeout';
+  const { drafts, calls } = draftsFor(editor, async (path, body, method) => {
+    if (mode === 'post-timeout') throw new Error('timed out');
+    if (mode === 'delete-500' && method === 'DELETE') { const e = new Error('boom'); e.status = 500; throw e; }
+    if (mode === 'delete-404' && method === 'DELETE') { const e = new Error('missing'); e.status = 404; throw e; }
+    if (mode === 'delete-code' && method === 'DELETE') { const e = new Error('missing'); e.code = 'DRAFT_NOT_FOUND'; throw e; }
+    return {};
+  });
+
+  // Failed POST still marks stored so subsequent DELETE will clean up if server wrote it.
+  assert.equal(await drafts.persist(), false);
+  assert.equal(drafts.hasStored('frame-a'), true);
+
+  // Failed 500 DELETE keeps stored = true so retry stays available.
+  mode = 'delete-500';
+  assert.equal(await drafts.remove('frame-a'), false);
+  assert.equal(drafts.hasStored('frame-a'), true);
+
+  // 404 DELETE confirms absence and clears stored.
+  mode = 'delete-404';
+  assert.equal(await drafts.remove('frame-a'), true);
+  assert.equal(drafts.hasStored('frame-a'), false);
+
+  // DRAFT_NOT_FOUND code also confirms absence.
+  mode = 'post-timeout';
+  assert.equal(await drafts.persist(), false);
+  assert.equal(drafts.hasStored('frame-a'), true);
+  mode = 'delete-code';
+  assert.equal(await drafts.remove('frame-a'), true);
+  assert.equal(drafts.hasStored('frame-a'), false);
+
+  assert.deepEqual(calls.map(c => c.method || 'POST'), ['POST', 'DELETE', 'DELETE', 'POST', 'DELETE']);
+});
+
+test('reopenDraftNotice distinguishes available, marketplace-pending, inspect-only, and stale drafts without auto-recovering', () => {
+  const editor = fixture();
+  const matchingAvailable = {
+    id: '00000000-0000-4000-8000-000000000010',
+    targetPath: '/isolated/omos.jsonc',
+    baseHash: 'a'.repeat(64),
+    originals: [{ path: ['agents', 'builder', 'model'], models: positions() }],
+    changes: [{ path: ['agents', 'builder', 'model'], models: positions('fixture/recovered') }],
+  };
+  const matchingStale = {
+    id: '00000000-0000-4000-8000-000000000011',
+    targetPath: '/isolated/omos.jsonc',
+    baseHash: 'b'.repeat(64),
+    originals: [{ path: ['agents', 'builder', 'model'], models: positions() }],
+    changes: [{ path: ['agents', 'builder', 'model'], models: positions('fixture/stale') }],
+  };
+  const matchingMarketplacePending = {
+    id: '00000000-0000-4000-8000-000000000013',
+    version: 2,
+    revision: 1,
+    targetPath: '/isolated/omos.jsonc',
+    baseHash: 'a'.repeat(64),
+    originals: [],
+    changes: [],
+    marketplace: {
+      sourceGeneration: 'cat-1',
+      catalogFingerprint: 'fp-1',
+      edits: [{ preset: 'quality', packageIds: ['pkg-a'], creations: [] }],
+      originals: [{ preset: 'quality', selectionPresent: false, packageIds: [] }],
+      identities: [{ id: 'pkg-a', version: '1.0.0', agentName: 'spec', digest: 'c'.repeat(64) }],
+    },
+  };
+  const matchingFutureVersion = {
+    id: '00000000-0000-4000-8000-000000000014',
+    version: 99,
+    targetPath: '/isolated/omos.jsonc',
+    baseHash: 'a'.repeat(64),
+  };
+  const matchingReadOnly = {
+    id: '00000000-0000-4000-8000-000000000015',
+    targetPath: '/isolated/omos.jsonc',
+    baseHash: 'a'.repeat(64),
+    readOnly: true,
+    originals: [],
+    changes: [],
+  };
+  const otherTarget = {
+    id: '00000000-0000-4000-8000-000000000012',
+    targetPath: '/isolated/other.jsonc',
+    baseHash: 'a'.repeat(64),
+    originals: [{ path: ['agents', 'builder', 'model'], models: positions() }],
+    changes: [{ path: ['agents', 'builder', 'model'], models: positions('fixture/other') }],
+  };
+
+  assert.equal(reopenDraftNotice(null, [matchingAvailable]), null);
+  assert.equal(reopenDraftNotice(editor, []), null);
+  assert.equal(reopenDraftNotice(editor, [otherTarget]), null);
+
+  const singleAvailable = reopenDraftNotice(editor, [matchingAvailable, otherTarget]);
+  assert.deepEqual(singleAvailable, {
+    count: 1,
+    availableCount: 1,
+    pendingMarketplaceCount: 0,
+    inspectOnlyCount: 0,
+    staleCount: 0,
+    message: '1 stored draft matches this file from an earlier session. Open Drafts to inspect or recover it.',
+  });
+
+  const pendingMarket = reopenDraftNotice(editor, [matchingMarketplacePending]);
+  assert.equal(pendingMarket.count, 1);
+  assert.equal(pendingMarket.pendingMarketplaceCount, 1);
+  assert.equal(pendingMarket.staleCount, 0);
+  assert.match(pendingMarket.message, /package verification needed/i);
+  assert.doesNotMatch(pendingMarket.message, /\bstale\b/i);
+
+  const inspectOnly = reopenDraftNotice(editor, [matchingFutureVersion, matchingReadOnly]);
+  assert.equal(inspectOnly.count, 2);
+  assert.equal(inspectOnly.inspectOnlyCount, 2);
+  assert.equal(inspectOnly.staleCount, 0);
+  assert.match(inspectOnly.message, /2 inspect-only stored drafts/);
+  assert.doesNotMatch(inspectOnly.message, /\bstale\b/i);
+
+  const mixed = reopenDraftNotice(editor, [matchingAvailable, matchingStale]);
+  assert.equal(mixed.count, 2);
+  assert.equal(mixed.availableCount, 1);
+  assert.equal(mixed.staleCount, 1);
+  assert.match(mixed.message, /2 stored drafts.*1 ready to recover.*Open Drafts/);
+
+  const staleOnly = reopenDraftNotice(editor, [matchingStale]);
+  assert.equal(staleOnly.count, 1);
+  assert.equal(staleOnly.availableCount, 0);
+  assert.equal(staleOnly.staleCount, 1);
+  assert.match(staleOnly.message, /1 stale stored draft.*Open Drafts to inspect it/);
+
+  // Never auto-recovers the editor.
+  assert.equal(dirtyGroups(editor).length, 0);
+
+  // Suppressed when editor is dirty, unknown, or conflicted.
+  editor.conflict = { baseHash: 'c'.repeat(64) };
+  assert.equal(reopenDraftNotice(editor, [matchingAvailable]), null);
+  editor.conflict = null;
+  editor.unknown = {};
+  assert.equal(reopenDraftNotice(editor, [matchingAvailable]), null);
+  editor.unknown = null;
+  changed(editor);
+  assert.equal(reopenDraftNotice(editor, [matchingAvailable]), null);
 });

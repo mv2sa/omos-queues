@@ -5,7 +5,8 @@ An unofficial [OpenChamber](https://github.com/openchamber/openchamber) extensio
 Licensed under the [MIT License](LICENSE).
 
 - Pick a model from search, type a `provider/model` ID, or use a favorite. Set per-position variants and reorder positions manually.
-- Copy, paste or reset one queue without changing the saved file. Recover a stored draft as a copy.
+- Copy, paste or reset one queue without changing the saved file. Export editable queues as portable JSON (`omos-queues-export` v1) to copy and import onto another instance, or recover a stored draft as a copy.
+- Guard unsaved edits on exit with an in-page Close/Leave check (Keep draft or Discard), eager draft flushing, and a non-blocking reopen notice when a stored draft matches the loaded file.
 - Review the diff before saving. A confirmed save checks for concurrent changes and retains a backup next to the file.
 - Stage a first Orchestrator default in a supported existing preset or edit [selections and overrides for installed marketplace agents](docs/MARKETPLACE-CONTRACT.md).
 
@@ -35,7 +36,7 @@ Open **OMOS queues → Settings** to confirm the global config path and OpenCode
 
 ## Editing and saving
 
-Search, Copy, Paste and Reset operate on the draft. **Review changes** opens the diff across the extension viewport. **Confirm and save** applies only the reviewed edits. Comments inside replaced values can be removed and are shown in the diff; unrelated file content stays intact. If a save outcome is unknown, check the file through the editor before trying again. A successful save does not reload OpenCode.
+Search, Copy, Paste, Reset and **JSON** (Export / Import) operate on the draft. Export copies editable model queues only (no prompts, MCPs, permissions, local paths or secrets); Import validates and previews matching updates before staging them. **Close** (desktop) and **Leave** (mobile when edits or a leftover stored draft are pending) confirm whether to keep or discard unsaved drafts before exiting, and reopening highlights matching stored drafts without auto-merging them. **Review changes** opens the diff across the extension viewport. **Confirm and save** applies only the reviewed edits. Comments inside replaced values can be removed and are shown in the diff; unrelated file content stays intact. If a save outcome is unknown, check the file through the editor before trying again. A successful save does not reload OpenCode.
 
 Favorites are local to the extension on the connected instance. You can optionally preview a read-only import from your OpenChamber profile; refreshing that preview does not replace stars. Marketplace configuration is likewise optional and does not install agents.
 

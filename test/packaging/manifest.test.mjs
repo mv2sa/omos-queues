@@ -17,7 +17,7 @@ const readJson = async (relative) => JSON.parse(await fs.readFile(path.join(REPO
 test('package.json keeps the supported private identity and manifest', async () => {
   const document = await readJson('package.json');
   assert.equal(document.name, PACKAGE_NAME);
-  assert.equal(document.version, '0.3.1');
+  assert.equal(document.version, '0.3.3');
   assert.equal(document.private, true, 'the package must never be publishable');
   assert.equal(document.type, 'module');
 

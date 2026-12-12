@@ -475,3 +475,140 @@ test('late completions from an obsolete scope never publish', async () => {
   assert.deepEqual(ready.flat, ['anthropic/claude-sonnet-4', 'openai/gpt-5']);
   catalog.shutdown();
 });
+
+test('a deadline kills a stubborn child, retries once, and only publishes clean output', async () => {
+  const root = makeRoot('catalog-deadline');
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const countFile = path.join(root, 'count');
+  const bin = writeFile(path.join(root, 'fake-opencode'), `#!/bin/sh
+echo x >> '${countFile}'
+count=$(wc -l < '${countFile}')
+if [ "$count" -eq 2 ]; then
+  trap '' TERM
+  echo 'partial/failed'
+  exec sleep 15
+fi
+if [ "$count" -eq 3 ]; then echo 'recovered/model'; else echo 'clean/model'; fi
+`, 0o755);
+  const catalog = createCatalog({
+    dataDir, env: { PATH: process.env.PATH }, deadlineMs: 700, logger: () => {},
+  });
+  const settings = { opencodeBin: bin, modelCwd: root, opencodeConfigDir: '' };
+  try {
+    const initial = catalog.status(settings, 'scope');
+    assert.equal(initial.state, 'loading');
+    const firstReady = await waitFor(() => {
+      const state = catalog.status(settings, 'scope');
+      return state.state === 'ready' ? state : null;
+    }, { label: 'initial timeout fixture catalog' });
+    assert.deepEqual(firstReady.flat, ['clean/model']);
+    const timestamp = firstReady.updatedAt;
+    const refresh = catalog.refresh(settings, 'scope');
+    assert.equal(refresh.state, 'loading');
+    await waitFor(() => counts(countFile) === 2, { label: 'stubborn deadline child started' });
+    assert.equal(catalog.status(settings, 'scope').state, 'loading');
+    assert.equal(catalog.refresh(settings, 'scope').state, 'loading');
+    assert.equal(counts(countFile), 2, 'GET and concurrent refresh coalesce while child is running');
+    const recovered = await waitFor(() => {
+      const state = catalog.status(settings, 'scope');
+      return state.state === 'ready' && state.updatedAt > timestamp ? state : null;
+    }, { label: 'deadline retry recovery', timeout: 8000 });
+    assert.deepEqual(recovered.flat, ['recovered/model'], 'clean retry replaces stale initial output');
+    assert.ok(Date.now() - timestamp < 8000, 'deadline settles well before fixture natural exit');
+    assert.equal(counts(countFile), 3, 'one initial success and exactly two attempts in refresh job');
+  } finally {
+    await catalog.shutdown();
+  }
+});
+
+test('persistent deadlines are terminal and preserve last-good cache metadata', async () => {
+  const root = makeRoot('catalog-deadline-terminal');
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const countFile = path.join(root, 'count');
+  const modeFile = path.join(root, 'mode');
+  const bin = writeFile(path.join(root, 'fake-opencode'), `#!/bin/sh
+echo x >> '${countFile}'
+  if [ "$(cat '${modeFile}')" = timeout ]; then
+  trap '' TERM
+  echo 'Location plugins did not finish activating'
+  exec sleep 15
+else
+  if [ "$(cat '${modeFile}')" = recovered ]; then echo 'recovered/model'; else echo 'good/model'; fi
+fi
+`, 0o755);
+  let clock = Date.now();
+  const catalog = createCatalog({
+    dataDir, env: { PATH: process.env.PATH }, now: () => clock, deadlineMs: 700, logger: () => {},
+  });
+  const settings = { opencodeBin: bin, modelCwd: root, opencodeConfigDir: '' };
+  try {
+    writeFile(modeFile, 'ok');
+    const initial = await waitFor(() => {
+      const state = catalog.status(settings, 'scope');
+      return state.state === 'ready' ? state : null;
+    }, { label: 'terminal timeout initial cache' });
+    const timestamp = initial.updatedAt;
+    clock += 5 * 60 * 1000 + 1;
+    writeFile(modeFile, 'timeout');
+    catalog.status(settings, 'scope');
+    const failed = await waitFor(() => {
+      const state = catalog.status(settings, 'scope');
+      return state.state === 'error' ? state : null;
+    }, { label: 'terminal timeout', timeout: 8000 });
+    assert.deepEqual(failed.flat, ['good/model']);
+    assert.equal(failed.updatedAt, timestamp);
+    assert.equal(failed.stale, true);
+    assert.match(failed.error.message, /60 seconds/);
+    const count = fs.readFileSync(countFile, 'utf8').trim().split('\n').length;
+    assert.equal(count, 3, 'initial success plus exactly two timeout attempts');
+    catalog.status(settings, 'scope');
+    assert.equal(fs.readFileSync(countFile, 'utf8').trim().split('\n').length, count,
+      'terminal failure does not respawn on reads');
+    writeFile(modeFile, 'recovered');
+    const explicit = catalog.refresh(settings, 'scope');
+    assert.equal(explicit.state, 'loading');
+    const retried = await waitFor(() => {
+      const state = catalog.status(settings, 'scope');
+      return state.state === 'ready' && state.updatedAt > timestamp ? state : null;
+    }, { label: 'explicit retry after terminal deadline' });
+    assert.deepEqual(retried.flat, ['recovered/model']);
+    assert.equal(counts(countFile), 4, 'explicit refresh starts a new single-attempt job');
+  } finally {
+    await catalog.shutdown();
+  }
+});
+
+test('external SIGKILL and maxBuffer errors never consume plugin-startup retries', async () => {
+  for (const mode of ['signal', 'overflow']) {
+    const root = makeRoot(`catalog-no-retry-${mode}`);
+    const dataDir = path.join(root, 'data');
+    fs.mkdirSync(dataDir, { recursive: true });
+    const countFile = path.join(root, 'count');
+    const bin = writeFile(path.join(root, 'fake-opencode'), `#!/bin/sh
+echo x >> '${countFile}'
+echo 'Location plugins did not finish activating' >&2
+if [ '${mode}' = signal ]; then kill -KILL $$; fi
+yes x | head -c 9000000
+exit 1
+`, 0o755);
+    const catalog = createCatalog({
+      dataDir, env: { PATH: process.env.PATH }, deadlineMs: 3000, logger: () => {},
+    });
+    const settings = { opencodeBin: bin, modelCwd: root, opencodeConfigDir: '' };
+    try {
+      catalog.status(settings, mode);
+      const failed = await waitFor(() => {
+        const state = catalog.status(settings, mode);
+        return state.state === 'error' ? state : null;
+      }, { label: `${mode} must not be retried`, timeout: 10_000 });
+      assert.equal(failed.state, 'error');
+      assert.equal(counts(countFile), 1, `${mode} with activation marker is not plugin startup exit`);
+      assert.equal(catalog.status(settings, mode).state, 'error');
+      assert.equal(counts(countFile), 1, `${mode} remains terminal on GET`);
+    } finally {
+      await catalog.shutdown();
+    }
+  }
+});

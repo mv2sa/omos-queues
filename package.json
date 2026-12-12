@@ -1,6 +1,6 @@
 {
   "name": "omos-queues-extension",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "private": true,
   "license": "MIT",
   "type": "module",
