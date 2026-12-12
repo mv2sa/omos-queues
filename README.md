@@ -39,6 +39,11 @@ Search, Copy, Paste and Reset operate on the draft. **Review changes** opens the
 
 Favorites are local to the extension on the connected instance. You can optionally preview a read-only import from your OpenChamber profile; refreshing that preview does not replace stars. Marketplace configuration is likewise optional and does not install agents.
 
+## My extensions
+
+- [Agent Task Timeline](https://github.com/mv2sa/openchamber-agent-task-timeline) shows which agents your chat called and when.
+- [Codex reset forecast](https://github.com/mv2sa/openchamber-codex-reset-forecast) shows the odds of a global usage limit reset in the next 24 and 48 hours.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for running checks and writing a useful issue or pull request. The [technical contract](CONTRACT.md) describes the write boundaries. Browser emulation is not a physical-device test.
