@@ -510,6 +510,17 @@ export const runDomWorkflow = async ({
   state = await waitFor((row) => row.picker.query === 'synthetic' && row.picker.list.length > 0);
   check('partial-search-only-shows-matches', !/not in the catalog|complete provider\/model/i.test(state.picker.guidance)
     && !state.picker.useId, { picker: state.picker });
+  const currentModel = state.rows[0].model;
+  check('filter-hides-current-model', !state.picker.list.some(row => row.id.endsWith('-' + currentModel)), { currentModel });
+  check('filtered-results-receive-focus', await browser.evaluate(`(() => {
+    const listbox = document.querySelector('#omos-model-picker [role="listbox"]');
+    listbox.focus();
+    return document.activeElement === listbox;
+  })()`, { context }));
+  await browser.pressKey('Enter', { context });
+  state = await stateNow();
+  check('enter-in-results-does-not-pick-hidden-model', !state.picker.hidden && state.rows[0].model === currentModel,
+    { picker: state.picker, currentModel });
   await browser.pressKey('Escape', { context });
   state = await waitFor((row) => row.picker.hidden === true);
   check('escape-cancels-picker', state.picker.hidden === true && state.footer.dirty === 'No unsaved changes', { picker: state.picker });

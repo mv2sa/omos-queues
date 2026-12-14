@@ -734,13 +734,14 @@ function renderPicker() {
   const local = favorites.getState(); const favoriteIds = new Set(local.record.models.map(modelRefId));
   const configured = state.groups.find(group => group.id === picker.groupId)?.models[picker.index]?.id;
   const visible = ids.slice(0, 300);
+  const selectedId = visible.includes(configured) ? configured : null;
   ui.modelGrid.style.setProperty('--result-rows', String(Math.max(1, visible.length)));
   const searchScrollTop = document.activeElement === ui.modelInput ? ui.picker.scrollTop : null;
   ui.modelList.update({ items: visible.map(id => ({ id, title: id,
     subtitle: favoriteIds.has(id) && (catalog.state !== 'ready' || catalog.stale || !catalog.flat.includes(id))
       ? catalog.state === 'ready' && !catalog.stale ? 'Configured ID, unavailable in the current catalog' : 'Availability is not verified by a current catalog'
       : undefined,
-    meta: [favoriteIds.has(id) ? 'Favorite' : '', id === configured ? 'Current' : ''].filter(Boolean).join(' · ') })), selectedId: configured });
+    meta: [favoriteIds.has(id) ? 'Favorite' : '', id === configured ? 'Current' : ''].filter(Boolean).join(' · ') })), selectedId });
   if (searchScrollTop !== null) ui.picker.scrollTop = searchScrollTop;
   const activeFavorite = ui.favoriteStars.contains(document.activeElement) ? document.activeElement.dataset.favoriteId : null;
   starHandles.forEach(handle => handle.dispose()); starHandles = []; ui.favoriteStars.replaceChildren();
