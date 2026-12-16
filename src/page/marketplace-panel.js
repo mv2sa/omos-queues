@@ -122,11 +122,11 @@ export function mountMarketplacePanel(root, { source, getEditor, isLocked, onEdi
     dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); } };
 }
 
-export function mountMarketplaceSource(root, { source }) {
+export function mountMarketplaceSource(root, { source, onDirtyChange = () => {} }) {
   let value = source.getState().source?.rootPath || ''; let dirty = false; let disposed = false; const handles = [];
-  const field = mountTextField(root, { label: 'Installed marketplace folder', value, mono: true, helper: 'Absolute store root. Read only; blank disconnects.', onChange(next) { value = next; dirty = true; } }); handles.push(field);
+  const field = mountTextField(root, { label: 'Installed marketplace folder', value, mono: true, helper: 'Absolute store root. Read only; blank disconnects.', onChange(next) { value = next; dirty = true; onDirtyChange(); } }); handles.push(field);
   const actions = slot(root, 'inline-actions');
-  const save = action(actions, 'Save source', async () => { const submitted = value; await source.configure(submitted); if (!source.getState().error && submitted === value) dirty = false; update(); }, handles);
+  const save = action(actions, 'Save source', async () => { const submitted = value; await source.configure(submitted); if (!source.getState().error && submitted === value) dirty = false; update(); onDirtyChange(); }, handles);
   const refresh = action(actions, 'Refresh source', () => { void source.refresh(); }, handles);
   const status = el('p', 'marketplace-status'); status.setAttribute('role', 'status'); root.append(status);
   function update() {
@@ -141,5 +141,9 @@ export function mountMarketplaceSource(root, { source }) {
     status.dataset.error = String(Boolean(error)); status.setAttribute('role', error ? 'alert' : 'status');
   }
   update();
-  return { update, dispose() { disposed = true; handles.forEach(handle => handle.dispose()); root.replaceChildren(); } };
+  return {
+    update,
+    isDirty: () => Boolean(dirty && value !== (source.getState().source?.rootPath || '')),
+    dispose() { disposed = true; handles.forEach(handle => handle.dispose()); root.replaceChildren(); },
+  };
 }

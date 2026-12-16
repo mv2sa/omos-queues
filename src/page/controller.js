@@ -1,10 +1,12 @@
 import {
-  clone, editLimit, isDirty, validModels, validModelId, replaceModels, makeDraft, validateChanges,
-  confirmPaste,
+  clone, dirtyGroups, editLimit, isDirty, validModels, validModelId, replaceModels, makeDraft, validateChanges,
+  confirmPaste, marketplaceSelectionCount,
   selectQueue, hasPendingEdits,
   draftHasOperations, validateDraftChanges, isPendingMarketplaceQueue,
   inspectableDraft, recoveryStatus,
 } from './editor-state.js';
+
+export const PAGE_DIRTY_REASON_MAX = 200;
 
 // Used by every target-scoped read, including its failure and completion paths.
 export function createRequestFence() {
@@ -56,11 +58,13 @@ export function createDraftController({ request, getState, getId, onStatus = () 
   let chain = Promise.resolve(true);
   let timer;
   const stored = new Set();
+  let synced = null;
   const cancel = () => { clearTimer(timer); timer = undefined; };
   const enqueue = action => { chain = chain.catch(() => false).then(action); return chain; };
   const current = (editor, revision, id) => getState() === editor && editor.revision === revision && getId() === id;
   async function remove(id = getId()) {
     return enqueue(async () => {
+      if (synced?.id === id) synced = null;
       if (!stored.has(id)) return true;
       try {
         await request(`/drafts/${encodeURIComponent(id)}`, undefined, 'DELETE');
@@ -84,10 +88,12 @@ export function createDraftController({ request, getState, getId, onStatus = () 
     const id = getId();
     const draft = makeDraft(editor, id);
     if (!validateDraftChanges(editor) || !storableDraft(draft)) {
+      if (synced?.id === id) synced = null;
       onStatus('This draft cannot be stored yet. The earlier stored draft is unchanged. Complete valid model IDs and supported draft values before closing this page.', true);
       return Promise.resolve(false);
     }
     if (!draftHasOperations(draft)) {
+      if (synced?.id === id) synced = null;
       if (keepStoredWhenClean) return chain;
       return remove(id).then(ok => {
         if (ok && current(editor, revision, id)) onStatus('No pending draft');
@@ -98,9 +104,13 @@ export function createDraftController({ request, getState, getId, onStatus = () 
       stored.add(id);
       try {
         await request('/drafts', draft);
-        if (current(editor, revision, id)) onStatus('Draft stored on server');
+        if (current(editor, revision, id)) {
+          synced = { editor, revision, id };
+          onStatus('Draft stored on server');
+        }
         return true;
       } catch (error) {
+        if (synced?.id === id) synced = null;
         if (current(editor, revision, id)) onStatus(`Draft could not be stored. ${error.message} Keep this page open or save explicitly.`, true);
         return false;
       }
@@ -109,7 +119,11 @@ export function createDraftController({ request, getState, getId, onStatus = () 
   return {
     persist, remove, cancel,
     hasStored: id => stored.has(id),
-    schedule() { cancel(); onStatus('Draft waiting to be stored'); timer = setTimer(() => { void persist(); }, delay); },
+    isCurrentSynced: () => {
+      const editor = getState();
+      return Boolean(editor && synced && synced.editor === editor && synced.revision === editor.revision && synced.id === getId() && stored.has(synced.id));
+    },
+    schedule() { cancel(); synced = null; onStatus('Draft waiting to be stored'); timer = setTimer(() => { void persist(); }, delay); },
     async drain() { cancel(); await chain; },
   };
 }
@@ -204,6 +218,46 @@ export function closeDisposition(editor, operation, { hasStoredDraft = false } =
   if (operation) return 'busy';
   if (editor?.unknown || editor?.pendingCommit) return 'unknown';
   return (editor && hasPendingEdits(editor)) || hasStoredDraft ? 'confirm' : 'close';
+}
+
+export function pageDirtyState(editor, operation, { hasStoredDraft = false, draftStored = false, openFormReason = '' } = {}) {
+  if (editor?.unknown || editor?.pendingCommit) {
+    return { dirty: true, reason: 'Save outcome is still unknown. Check the file outcome before leaving.' };
+  }
+  if (['commit', 'settings', 'discard', 'draft-delete'].includes(operation)) {
+    return { dirty: true, reason: 'An operation is still in progress. Wait for it to finish before leaving.' };
+  }
+  if (editor && hasPendingEdits(editor)) {
+    const dirty = dirtyGroups(editor).length;
+    const selections = marketplaceSelectionCount(editor);
+    const summary = [
+      dirty ? `${dirty} ${dirty === 1 ? 'queue' : 'queues'} changed` : '',
+      selections ? `${selections} ${selections === 1 ? 'preset selection' : 'preset selections'} staged` : '',
+    ].filter(Boolean).join(' and ') || 'Unsaved edits';
+    const note = draftStored
+      ? 'A recovery draft is stored on the server.'
+      : 'Draft is not stored on the server yet.';
+    return {
+      dirty: true,
+      reason: `${summary} — not saved to the OMOS file yet. ${note}`.slice(0, PAGE_DIRTY_REASON_MAX),
+    };
+  }
+  if (hasStoredDraft) {
+    return { dirty: true, reason: 'A stored draft still remains on the server.' };
+  }
+  const formReason = typeof openFormReason === 'string'
+    ? openFormReason.replace(/\s+/g, ' ').trim().slice(0, PAGE_DIRTY_REASON_MAX).trim()
+    : '';
+  if (formReason) {
+    return { dirty: true, reason: formReason };
+  }
+  return { dirty: false };
+}
+
+export function importPreviewDirtyReason(plan, rawText) {
+  if (plan?.applicableCount > 0) return 'Unstaged queue import preview.';
+  if (typeof rawText === 'string' && rawText.trim()) return 'Unsaved queue import JSON.';
+  return '';
 }
 
 export function reopenDraftNotice(editor, drafts) {

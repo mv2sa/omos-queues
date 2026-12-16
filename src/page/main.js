@@ -18,7 +18,7 @@ import {
 import {
   createRequestFence, createOperations, createDraftController, discardEdits, changeSettings,
   beginModelPick, applyModelPick, handlePickerKey, queueActions, createDialogFocus,
-  reloadDisposition, closeDisposition, reopenDraftNotice, confirmPasteWithFeedback,
+  reloadDisposition, closeDisposition, pageDirtyState, importPreviewDirtyReason, reopenDraftNotice, confirmPasteWithFeedback,
   completeDialogAction,
   jumpToQueue, actionPresentation, pickerViewport, pickerTabWrap,
 } from './controller.js';
@@ -57,6 +57,7 @@ let dialogCancel = null;
 let dialogBack = null;
 let dialogBusy = false;
 let dialogEpoch = 0;
+let dialogDirtyReason = () => '';
 let navHandles = [];
 let navSignature = '';
 let workspacePlan = [];
@@ -67,7 +68,10 @@ let importReturnFocus = null;
 let viewportFrame = null;
 let documentViewport;
 let hostKeyboard = 0;
+let mobileFormFactor = false;
+let supportsPageDirtyGuard = false;
 let hostCanClose = true;
+let lastPageDirty = { dirty: false, reason: undefined };
 let copyFeedback = null;
 let announcement;
 let lastDraftError = '';
@@ -132,6 +136,16 @@ function updateReopenNotice() {
   }
   ui.reopenNoticeText.textContent = notice.message;
   ui.reopenNotice.hidden = false;
+}
+function syncPageDirty() {
+  const next = pageDirtyState(state, operation, {
+    hasStoredDraft: draftController.hasStored(draftId),
+    draftStored: draftController.isCurrentSynced(),
+    openFormReason: ui.dialog?.open ? dialogDirtyReason() : '',
+  });
+  if (next.dirty === lastPageDirty.dirty && next.reason === lastPageDirty.reason) return;
+  lastPageDirty = { dirty: next.dirty, reason: next.reason };
+  host.reportPageDirty(next);
 }
 function notifyClipboardListeners() {
   for (const listener of clipboardListeners) listener();
@@ -223,7 +237,7 @@ function updateStatus() {
   ui.jsonMenuButton.disabled = !canExport;
   const hasStoredDraft = draftController.hasStored(draftId);
   const closeAction = closeDisposition(state, operation, { hasStoredDraft });
-  if (hostCanClose) {
+  if (!mobileFormFactor) {
     ui.closePage.slot.hidden = false;
     ui.closePage.node.classList.add('header-close-button');
     ui.closePageIcon.toggleAttribute('hidden', false);
@@ -246,6 +260,7 @@ function updateStatus() {
   updateReopenNotice();
   updateQueueActions();
   marketplacePanel?.update();
+  syncPageDirty();
 }
 function targetContext() {
   return describeTarget({ target: state?.target, selectedPath: settings?.configFile,
@@ -936,6 +951,7 @@ function openDialog(title, body, { documentMode = false } = {}) {
   dialogCleanup = [];
   dialogCancel = null;
   dialogBack = null;
+  dialogDirtyReason = () => '';
   ui.dialog.dataset.dialogMode = documentMode ? 'document' : 'normal';
   let context = ui.dialogBody;
   if (documentMode) {
@@ -971,10 +987,12 @@ function closeDialog(restore = true, acknowledged = false) {
   dialogBusy = false;
   dialogCancel?.(); dialogCancel = null;
   dialogBack = null;
+  dialogDirtyReason = () => '';
   dialogCleanup.forEach(handle => handle.dispose()); dialogCleanup = [];
   ui.dialog.close();
   ui.dialog.dataset.dialogMode = 'normal';
   documentViewport = undefined;
+  syncPageDirty();
   if (restore) dialogFocus.restore();
 }
 function dialogError(error) { ui.dialogError.textContent = error.message || error; ui.dialogError.hidden = false; }
@@ -1053,8 +1071,10 @@ function openCustomVariant(index, groupId = state?.selectedId) {
   const group = state?.groups.find(group => group.id === groupId);
   if (!group || !group.models[index]) return;
   openDialog('Custom variant', 'Enter a variant supported by this model. An empty value inherits the queue default.');
-  let value = group.models[index].variant;
-  const field = mountTextField(ui.dialogBody, { label: 'Variant', value, mono: true, onChange: next => { value = next; } });
+  const initialVariant = group.models[index].variant;
+  let value = initialVariant;
+  dialogDirtyReason = () => (value !== initialVariant ? 'Unsaved custom variant.' : '');
+  const field = mountTextField(ui.dialogBody, { label: 'Variant', value, mono: true, onChange: next => { value = next; syncPageDirty(); } });
   dialogCleanup.push(field);
   dialogButton('Cancel', () => closeDialog());
   dialogButton('Use variant', () => {
@@ -1258,6 +1278,7 @@ function openImportDialog(initialText = '') {
   openDialog('Import queues JSON', 'Paste an exported queues JSON payload. Matching queues will be previewed before anything is staged into your draft.');
   if (!wasOpen) dialogFocus.origin = ui.jsonMenuButton;
   let rawText = initialText;
+  dialogDirtyReason = () => (rawText.trim() ? 'Unsaved queue import JSON.' : '');
   const field = mountTextField(ui.dialogBody, {
     label: 'Exported queues JSON',
     value: rawText,
@@ -1265,8 +1286,9 @@ function openImportDialog(initialText = '') {
     rows: 10,
     mono: true,
     placeholder: '{\n  "format": "omos-queues-export",\n  "version": 1,\n  "queues": []\n}',
-    onChange: next => { rawText = next; ui.dialogError.hidden = true; },
+    onChange: next => { rawText = next; ui.dialogError.hidden = true; syncPageDirty(); },
   });
+  syncPageDirty();
   dialogCleanup.push(field);
   const textarea = ui.dialogBody.querySelector('textarea');
   if (textarea) { textarea.dir = 'ltr'; textarea.spellcheck = false; }
@@ -1297,6 +1319,8 @@ function openImportPreview(plan, rawText) {
   const summary = parts.join(' · ') || '0 queues in import';
   const context = openDialog('Preview queue import', summary, { documentMode: true });
   dialogBack = () => openImportDialog(rawText);
+  dialogDirtyReason = () => importPreviewDirtyReason(plan, rawText);
+  syncPageDirty();
   if (plan.transactionLimitReason) {
     const blocked = el('p', 'status-box document-warning', plan.transactionLimitReason);
     blocked.dataset.tone = 'error';
@@ -1738,13 +1762,23 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
   const favoriteDetails = el('details', 'ui-help settings-favorites'); favoriteDetails.open = favoritesOpen;
   favoriteDetails.append(el('summary', '', 'Favorites and profile import'), el('p', '', 'Stars only affect this extension.'));
   const favoriteRoot = slot(favoriteDetails, 'favorites-panel'); ui.dialogBody.append(favoriteDetails);
-  const favoritePanel = mountFavoritesPanel(favoriteRoot, { favorites, source: favoriteSource, getCatalog: () => catalog, onImport: reviewFavoriteImport });
+  const favoritePanel = mountFavoritesPanel(favoriteRoot, { favorites, source: favoriteSource, getCatalog: () => catalog, onImport: reviewFavoriteImport, onDirtyChange: syncPageDirty });
   favoritesPanel = favoritePanel;
   dialogCleanup.push({ dispose() { favoritePanel.dispose(); if (favoritesPanel === favoritePanel) favoritesPanel = null; } });
   const marketDetails = el('details', 'ui-help settings-marketplace'); marketDetails.open = marketplaceOpen;
   marketDetails.append(el('summary', '', 'Marketplace source'));
   const marketRoot = slot(marketDetails); ui.dialogBody.append(marketDetails);
-  const marketSource = mountMarketplaceSource(marketRoot, { source: marketplace }); marketplaceSourcePanel = marketSource;
+  const marketSource = mountMarketplaceSource(marketRoot, { source: marketplace, onDirtyChange: syncPageDirty }); marketplaceSourcePanel = marketSource;
+  let settingsValues = null;
+  let initialSettingsValues = null;
+  dialogDirtyReason = () => {
+    if (settingsValues && initialSettingsValues
+      && ['configFile', 'opencodeBin', 'modelCwd', 'opencodeConfigDir'].some(key => settingsValues[key] !== initialSettingsValues[key])) {
+      return 'Unsaved server settings changes.';
+    }
+    if (favoritePanel.isDirty() || marketSource.isDirty()) return 'Unsaved source settings changes.';
+    return '';
+  };
   let marketReadStarted = marketplaceOpen;
   const refreshMarketDetails = () => {
     if (marketDetails.open && !marketReadStarted) { marketReadStarted = true; void marketplace.refresh(); }
@@ -1768,6 +1802,8 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
   if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
   loading.remove();
   const values = { configFile: '', opencodeBin: 'opencode', modelCwd: '', opencodeConfigDir: '', ...settings };
+  settingsValues = values;
+  initialSettingsValues = clone(values);
   const fields = [];
   for (const [key, label, helper] of [
     ['configFile', 'OMOS configuration file', 'Absolute server path to the global JSONC or JSON file.'],
@@ -1775,7 +1811,7 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
     ['modelCwd', 'Model working directory', 'Absolute server directory used for model enumeration.'],
     ['opencodeConfigDir', 'OpenCode configuration directory', 'Optional absolute server path. Empty uses the standard OpenCode context.'],
   ]) {
-    const field = mountTextField(form, { label, helper, value: values[key], mono: true, onChange: value => { values[key] = value; } });
+    const field = mountTextField(form, { label, helper, value: values[key], mono: true, onChange: value => { values[key] = value; syncPageDirty(); } });
     fields.push(field);
     dialogCleanup.push(field);
   }
@@ -2064,8 +2100,11 @@ function mount() {
 host.onReady(createReadyReceiver(ready => {
   applyHostReady(ready, document.documentElement);
   hostKeyboard = Number.isFinite(ready.device?.keyboard) ? ready.device.keyboard : 0;
-  hostCanClose = !['phone', 'tablet'].includes(ready.device?.formFactor);
+  mobileFormFactor = ['phone', 'tablet'].includes(ready.device?.formFactor);
+  supportsPageDirtyGuard = ready.features?.pageDirtyGuard === true;
+  hostCanClose = !mobileFormFactor || supportsPageDirtyGuard;
   if (ui.layout) updateStatus();
+  else syncPageDirty();
   scheduleFullViewport();
 }, mount));
 document.addEventListener('visibilitychange', () => {
@@ -2074,7 +2113,8 @@ document.addEventListener('visibilitychange', () => {
   else if (state && hasPendingEdits(state)) void flushDraft();
 });
 window.addEventListener('beforeunload', event => {
-  if (state && (hasPendingEdits(state) || state.unknown || state.pendingCommit)) {
+  if (supportsPageDirtyGuard) return;
+  if (lastPageDirty.dirty) {
     event.preventDefault();
     event.returnValue = '';
   }

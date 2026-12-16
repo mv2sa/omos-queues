@@ -22,7 +22,7 @@ export function favoritesStatus(local) {
         : `${local.record.models.length} extension ${local.record.models.length === 1 ? 'favorite' : 'favorites'}` : 'Extension favorites have not loaded');
 }
 
-export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImport }) {
+export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImport, onDirtyChange = () => {} }) {
   const localStatus = el('p', 'favorites-status'); localStatus.setAttribute('role', 'status');
   const retryActions = el('div', 'inline-actions');
   const retryRead = action(retryActions, 'Retry favorites read', () => { void favorites.load({ retry: true }); });
@@ -36,7 +36,7 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
   let pathValue = savedPath || ''; let pathDirty = false;
   const field = mountTextField(section, { label: 'Saved profile preferences file', value: pathValue, mono: true,
     helper: 'Absolute preferences.json path; no guessing. Blank disconnects.',
-    onChange(value) { pathValue = value; pathDirty = true; updateCurrentSource(); },
+    onChange(value) { pathValue = value; pathDirty = true; updateCurrentSource(); onDirtyChange(); },
   });
   const sourceActions = el('div', 'inline-actions favorite-source-actions');
   const save = action(sourceActions, 'Save source', async () => {
@@ -44,6 +44,7 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
     await source.configure(submitted);
     if (pathValue === submitted && !source.getState().error) pathDirty = false;
     update();
+    onDirtyChange();
   });
   const refresh = action(sourceActions, 'Refresh source', () => { void source.refresh(); });
   const review = action(sourceActions, 'Review import', onImport);
@@ -125,5 +126,9 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
     }
   }
   update();
-  return { update, dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); } };
+  return {
+    update,
+    isDirty: () => Boolean(pathDirty && pathValue !== (savedPath ?? '')),
+    dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); },
+  };
 }

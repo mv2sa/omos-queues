@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   createRequestFence, createOperations, createDraftController, discardEdits, changeSettings,
   beginModelPick, applyModelPick, handlePickerKey, queueActions, createDialogFocus,
-  reloadDisposition, closeDisposition, reopenDraftNotice, confirmPasteWithFeedback,
+  reloadDisposition, closeDisposition, pageDirtyState, importPreviewDirtyReason, PAGE_DIRTY_REASON_MAX, reopenDraftNotice, confirmPasteWithFeedback,
   completeDialogAction,
 } from '../../src/page/controller.js';
 import {
@@ -533,4 +533,98 @@ test('reopenDraftNotice distinguishes available, marketplace-pending, inspect-on
   editor.unknown = null;
   changed(editor);
   assert.equal(reopenDraftNotice(editor, [matchingAvailable]), null);
+});
+
+test('pageDirtyState prioritizes unknown saves, active mutations, queue edits, stored drafts, and open dialog forms', () => {
+  const editor = fixture();
+  assert.deepEqual(pageDirtyState(null, ''), { dirty: false });
+  assert.deepEqual(pageDirtyState(editor, ''), { dirty: false });
+  assert.deepEqual(pageDirtyState(editor, 'load'), { dirty: false });
+  assert.deepEqual(pageDirtyState(editor, 'preview'), { dirty: false });
+
+  // Open modal form input marks page dirty even when queues are clean.
+  assert.deepEqual(pageDirtyState(editor, '', { openFormReason: '  Unsaved   server settings changes. ' }), {
+    dirty: true,
+    reason: 'Unsaved server settings changes.',
+  });
+  const longReason = pageDirtyState(editor, '', { openFormReason: 'x'.repeat(300) });
+  assert.equal(longReason.dirty, true);
+  assert.equal(longReason.reason.length, PAGE_DIRTY_REASON_MAX);
+
+  // Import preview keeps dirty state when zero queues apply but JSON text remains editable via Back.
+  assert.equal(importPreviewDirtyReason({ applicableCount: 2 }, '{"queues":[]}'), 'Unstaged queue import preview.');
+  assert.equal(importPreviewDirtyReason({ applicableCount: 0 }, '{"queues":[]}'), 'Unsaved queue import JSON.');
+  assert.equal(importPreviewDirtyReason({ applicableCount: 0 }, '   '), '');
+  assert.deepEqual(
+    pageDirtyState(editor, '', { openFormReason: importPreviewDirtyReason({ applicableCount: 0 }, '{"queues":[]}') }),
+    { dirty: true, reason: 'Unsaved queue import JSON.' },
+  );
+  assert.deepEqual(
+    pageDirtyState(editor, '', { openFormReason: '' }),
+    { dirty: false },
+  );
+
+  // Leftover stored draft takes precedence over dialog form.
+  assert.deepEqual(pageDirtyState(editor, '', { hasStoredDraft: true, openFormReason: 'Unsaved settings.' }), {
+    dirty: true,
+    reason: 'A stored draft still remains on the server.',
+  });
+
+  // Queue edits report unsaved count and whether a recovery draft is synced.
+  changed(editor);
+  const unsynced = pageDirtyState(editor, '', { draftStored: false });
+  assert.equal(unsynced.dirty, true);
+  assert.match(unsynced.reason, /1 queue changed/);
+  assert.match(unsynced.reason, /not stored on the server yet/i);
+
+  const synced = pageDirtyState(editor, '', { draftStored: true });
+  assert.equal(synced.dirty, true);
+  assert.match(synced.reason, /1 queue changed/);
+  assert.match(synced.reason, /recovery draft is stored/i);
+
+  // In-flight mutating operations take precedence over ordinary edits.
+  for (const op of ['commit', 'settings', 'discard', 'draft-delete']) {
+    const busy = pageDirtyState(editor, op, { draftStored: true });
+    assert.equal(busy.dirty, true);
+    assert.match(busy.reason, /operation is still in progress/i);
+  }
+
+  // Unknown or pendingCommit takes highest priority.
+  editor.pendingCommit = { saved: snapshot(editor) };
+  assert.match(pageDirtyState(editor, 'commit').reason, /Save outcome is still unknown/i);
+  editor.pendingCommit = null;
+  editor.unknown = { saved: snapshot(editor) };
+  assert.match(pageDirtyState(editor, '').reason, /Save outcome is still unknown/i);
+});
+
+test('draft controller tracks isCurrentSynced accurately across schedule, persist, edits, failures, and remove', async () => {
+  const editor = fixture();
+  let failPost = false;
+  const { drafts } = draftsFor(editor, async (_path, _body, method) => {
+    if (failPost && !method) throw new Error('offline');
+    return {};
+  });
+  assert.equal(drafts.isCurrentSynced(), false);
+  changed(editor);
+  drafts.schedule();
+  assert.equal(drafts.isCurrentSynced(), false);
+  assert.equal(await drafts.persist(), true);
+  assert.equal(drafts.isCurrentSynced(), true);
+
+  // A new edit invalidates the synced revision immediately.
+  replaceModels(editor, editor.groups[0].id, positions('fixture/newer'));
+  assert.equal(drafts.isCurrentSynced(), false);
+
+  // Failed POST keeps isCurrentSynced false even though hasStored is true.
+  failPost = true;
+  assert.equal(await drafts.persist(), false);
+  assert.equal(drafts.hasStored('frame-a'), true);
+  assert.equal(drafts.isCurrentSynced(), false);
+
+  // Successful POST marks current revision synced; remove clears it.
+  failPost = false;
+  assert.equal(await drafts.persist(), true);
+  assert.equal(drafts.isCurrentSynced(), true);
+  assert.equal(await drafts.remove('frame-a'), true);
+  assert.equal(drafts.isCurrentSynced(), false);
 });

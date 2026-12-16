@@ -90,7 +90,7 @@ test('the receipt binds the version, payload bytes and an explicitly uncommitted
   assert.deepEqual(receipt.package, {
     name: 'omos-queues-extension', version: '0.1.0', extensionId: 'omos-queues',
   });
-  assert.deepEqual(receipt.host, { sdk: '2.7.1', engine: '>=2.7.1' });
+  assert.deepEqual(receipt.host, { sdk: '2.10.2', engine: '>=2.7.1' });
   assert.deepEqual(receipt.source, { state: 'uncommitted', commit: null, dirty: true });
   assert.equal(receipt.archive.file, 'omos-queues-0.1.0.zip');
   assert.equal(receipt.archive.bytes, (await fs.stat(archivePathIn(fixture.out, '0.1.0'))).size);
