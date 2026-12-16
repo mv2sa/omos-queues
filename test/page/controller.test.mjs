@@ -621,8 +621,13 @@ test('draft controller tracks isCurrentSynced accurately across schedule, persis
   assert.equal(drafts.hasStored('frame-a'), true);
   assert.equal(drafts.isCurrentSynced(), false);
 
-  // Successful POST marks current revision synced; remove clears it.
+  // Successful POST marks current revision synced; acknowledging a save changes baseHash
+  // without incrementing revision, which must immediately invalidate synced until re-persisted.
   failPost = false;
+  assert.equal(await drafts.persist(), true);
+  assert.equal(drafts.isCurrentSynced(), true);
+  acknowledgeSave(editor, { saved: { changes: [], marketplace: null, primaryCreations: [] } }, { baseHash: 'b'.repeat(64) });
+  assert.equal(drafts.isCurrentSynced(), false);
   assert.equal(await drafts.persist(), true);
   assert.equal(drafts.isCurrentSynced(), true);
   assert.equal(await drafts.remove('frame-a'), true);

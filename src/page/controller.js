@@ -104,8 +104,8 @@ export function createDraftController({ request, getState, getId, onStatus = () 
       stored.add(id);
       try {
         await request('/drafts', draft);
-        if (current(editor, revision, id)) {
-          synced = { editor, revision, id };
+        if (current(editor, revision, id) && editor.baseHash === draft.baseHash && editor.target?.path === draft.targetPath) {
+          synced = { editor, revision, id, baseHash: draft.baseHash, targetPath: draft.targetPath };
           onStatus('Draft stored on server');
         }
         return true;
@@ -121,7 +121,11 @@ export function createDraftController({ request, getState, getId, onStatus = () 
     hasStored: id => stored.has(id),
     isCurrentSynced: () => {
       const editor = getState();
-      return Boolean(editor && synced && synced.editor === editor && synced.revision === editor.revision && synced.id === getId() && stored.has(synced.id));
+      return Boolean(
+        editor && synced && synced.editor === editor && synced.revision === editor.revision
+        && synced.baseHash === editor.baseHash && synced.targetPath === editor.target?.path
+        && synced.id === getId() && stored.has(synced.id),
+      );
     },
     schedule() { cancel(); synced = null; onStatus('Draft waiting to be stored'); timer = setTimer(() => { void persist(); }, delay); },
     async drain() { cancel(); await chain; },
