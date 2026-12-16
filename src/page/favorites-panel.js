@@ -36,7 +36,7 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
   let pathValue = savedPath || ''; let pathDirty = false;
   const field = mountTextField(section, { label: 'Saved profile preferences file', value: pathValue, mono: true,
     helper: 'Absolute preferences.json path; no guessing. Blank disconnects.',
-    onChange(value) { pathValue = value; pathDirty = true; updateCurrentSource(); onDirtyChange(); },
+    onChange(value) { pathValue = value; pathDirty = true; updateCurrentSource(); },
   });
   const sourceActions = el('div', 'inline-actions favorite-source-actions');
   const save = action(sourceActions, 'Save source', async () => {
@@ -44,7 +44,6 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
     await source.configure(submitted);
     if (pathValue === submitted && !source.getState().error) pathDirty = false;
     update();
-    onDirtyChange();
   });
   const refresh = action(sourceActions, 'Refresh source', () => { void source.refresh(); });
   const review = action(sourceActions, 'Review import', onImport);
@@ -60,9 +59,18 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
   section.append(sourceActions, sourceStatus, currentSource, staleNotice, preview, help); root.append(section);
   const handles = [field, retryRead.handle, retryWrite.handle, save.handle, refresh.handle, review.handle];
   let rowHandles = []; let rowsSignature = ''; let previewSignature = ''; let disposed = false;
+  let lastReportedDirty = false;
+  const currentDirty = () => Boolean(pathDirty && pathValue !== (savedPath ?? ''));
+  const notifyDirty = () => {
+    const next = currentDirty();
+    if (next === lastReportedDirty) return;
+    lastReportedDirty = next;
+    onDirtyChange();
+  };
   function updateCurrentSource() {
     currentSource.hidden = savedPath === undefined || pathValue === savedPath;
     currentSourcePath.textContent = currentSource.hidden ? '' : savedPath || 'Not connected';
+    notifyDirty();
   }
   function update() {
     if (disposed) return;
@@ -128,7 +136,7 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
   update();
   return {
     update,
-    isDirty: () => Boolean(pathDirty && pathValue !== (savedPath ?? '')),
+    isDirty: currentDirty,
     dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); },
   };
 }
