@@ -22,7 +22,7 @@ export function favoritesStatus(local) {
         : `${local.record.models.length} extension ${local.record.models.length === 1 ? 'favorite' : 'favorites'}` : 'Extension favorites have not loaded');
 }
 
-export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImport }) {
+export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImport, onDirtyChange = () => {} }) {
   const localStatus = el('p', 'favorites-status'); localStatus.setAttribute('role', 'status');
   const retryActions = el('div', 'inline-actions');
   const retryRead = action(retryActions, 'Retry favorites read', () => { void favorites.load({ retry: true }); });
@@ -59,9 +59,18 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
   section.append(sourceActions, sourceStatus, currentSource, staleNotice, preview, help); root.append(section);
   const handles = [field, retryRead.handle, retryWrite.handle, save.handle, refresh.handle, review.handle];
   let rowHandles = []; let rowsSignature = ''; let previewSignature = ''; let disposed = false;
+  let lastReportedDirty = false;
+  const currentDirty = () => Boolean(pathDirty && pathValue !== (savedPath ?? ''));
+  const notifyDirty = () => {
+    const next = currentDirty();
+    if (next === lastReportedDirty) return;
+    lastReportedDirty = next;
+    onDirtyChange();
+  };
   function updateCurrentSource() {
     currentSource.hidden = savedPath === undefined || pathValue === savedPath;
     currentSourcePath.textContent = currentSource.hidden ? '' : savedPath || 'Not connected';
+    notifyDirty();
   }
   function update() {
     if (disposed) return;
@@ -125,5 +134,9 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
     }
   }
   update();
-  return { update, dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); } };
+  return {
+    update,
+    isDirty: currentDirty,
+    dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); },
+  };
 }

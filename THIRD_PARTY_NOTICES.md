@@ -37,7 +37,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## @openchamber/sdk 2.7.1
+## @openchamber/sdk 2.10.2
 
 Bundled into `page/main.js` (guest frame helpers and UI primitives). The host
 provides the SDK contract at runtime; the package is not shipped separately.

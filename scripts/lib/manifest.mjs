@@ -9,7 +9,7 @@ export const DISPLAY_NAME = 'OMOS queues';
 export const PANEL_ICON = 'stack';
 export const API_VERSION = 1;
 export const ENGINE = '>=2.7.1';
-export const SDK_VERSION = '2.7.1';
+export const SDK_VERSION = '2.10.2';
 export const JSONC_PARSER_VERSION = '3.3.1';
 export const PAGE_ENTRY = 'page/index.html';
 export const PAGE_TITLE = 'OMOS queues';

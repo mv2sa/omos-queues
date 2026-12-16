@@ -6,7 +6,7 @@ import { VERSION as MAIN_VERSION, createServiceServer, startService } from '../.
 import { TOKEN, call, makeEnv, makeRoot, startService as startTestService } from './helpers.mjs';
 
 test('importing the built entry is passive and exports the service surface', async () => {
-  assert.equal(MAIN_VERSION, '0.3.3');
+  assert.equal(MAIN_VERSION, '0.3.4');
   assert.equal(typeof createServiceServer, 'function');
   assert.equal(typeof startService, 'function');
   // No listener was opened by the import: binding the same port must succeed.

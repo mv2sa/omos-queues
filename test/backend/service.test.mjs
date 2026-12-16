@@ -38,7 +38,7 @@ test('health needs the host bearer, rejects browser origins and is always availa
     assert.equal(wrong.status, 401);
     const health = await call(baseUrl, 'GET', '/health');
     assert.equal(health.status, 200);
-    assert.deepEqual(health.body, { ok: true, version: '0.3.3' });
+    assert.deepEqual(health.body, { ok: true, version: '0.3.4' });
     assert.equal(health.headers.get('cache-control'), 'no-store');
     assert.equal(health.headers.get('access-control-allow-origin'), null);
     const origin = await call(baseUrl, 'GET', '/health', { headers: { origin: 'http://evil.example' } });
@@ -60,7 +60,7 @@ test('config projects primary slots and stages only an explicit orchestrator cre
   try {
     const { baseUrl } = context;
     const snapshot = await configSnapshot(baseUrl);
-    assert.equal((await call(baseUrl, 'GET', '/health')).body.version, '0.3.3');
+    assert.equal((await call(baseUrl, 'GET', '/health')).body.version, '0.3.4');
     assert.ok(snapshot.primarySlots.some(slot => slot.preset === 'SAFE' && slot.agent === 'orchestrator' && slot.canCreate));
     const original = fs.readFileSync(configFile, 'utf8');
     const request = {

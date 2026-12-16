@@ -122,9 +122,16 @@ export function mountMarketplacePanel(root, { source, getEditor, isLocked, onEdi
     dispose() { disposed = true; [...handles, ...rowHandles].forEach(handle => handle.dispose()); root.replaceChildren(); } };
 }
 
-export function mountMarketplaceSource(root, { source }) {
-  let value = source.getState().source?.rootPath || ''; let dirty = false; let disposed = false; const handles = [];
-  const field = mountTextField(root, { label: 'Installed marketplace folder', value, mono: true, helper: 'Absolute store root. Read only; blank disconnects.', onChange(next) { value = next; dirty = true; } }); handles.push(field);
+export function mountMarketplaceSource(root, { source, onDirtyChange = () => {} }) {
+  let value = source.getState().source?.rootPath || ''; let dirty = false; let disposed = false; let lastReportedDirty = false; const handles = [];
+  const currentDirty = () => Boolean(dirty && value !== (source.getState().source?.rootPath || ''));
+  const notifyDirty = () => {
+    const next = currentDirty();
+    if (next === lastReportedDirty) return;
+    lastReportedDirty = next;
+    onDirtyChange();
+  };
+  const field = mountTextField(root, { label: 'Installed marketplace folder', value, mono: true, helper: 'Absolute store root. Read only; blank disconnects.', onChange(next) { value = next; dirty = true; notifyDirty(); } }); handles.push(field);
   const actions = slot(root, 'inline-actions');
   const save = action(actions, 'Save source', async () => { const submitted = value; await source.configure(submitted); if (!source.getState().error && submitted === value) dirty = false; update(); }, handles);
   const refresh = action(actions, 'Refresh source', () => { void source.refresh(); }, handles);
@@ -139,7 +146,12 @@ export function mountMarketplaceSource(root, { source }) {
     status.textContent = error || (state.busy ? 'Reading installed metadata' : state.catalog?.state === 'ready' ? `${state.catalog.packages.length} installed packages` : '');
     status.hidden = !status.textContent;
     status.dataset.error = String(Boolean(error)); status.setAttribute('role', error ? 'alert' : 'status');
+    notifyDirty();
   }
   update();
-  return { update, dispose() { disposed = true; handles.forEach(handle => handle.dispose()); root.replaceChildren(); } };
+  return {
+    update,
+    isDirty: currentDirty,
+    dispose() { disposed = true; handles.forEach(handle => handle.dispose()); root.replaceChildren(); },
+  };
 }
