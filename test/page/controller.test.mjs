@@ -626,7 +626,7 @@ test('draft controller tracks isCurrentSynced accurately across schedule, persis
   failPost = false;
   assert.equal(await drafts.persist(), true);
   assert.equal(drafts.isCurrentSynced(), true);
-  acknowledgeSave(editor, { saved: { changes: [], marketplace: null, primaryCreations: [] } }, { baseHash: 'b'.repeat(64) });
+  acknowledgeSave(editor, { saved: { baseHash: editor.baseHash, changes: [], marketplace: null, primaryCreations: [] } }, { baseHash: 'b'.repeat(64) });
   assert.equal(drafts.isCurrentSynced(), false);
   assert.equal(await drafts.persist(), true);
   assert.equal(drafts.isCurrentSynced(), true);
