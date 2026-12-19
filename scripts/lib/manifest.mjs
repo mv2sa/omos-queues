@@ -19,10 +19,138 @@ export const SERVICE_PERMISSIONS = Object.freeze({ exec: ['opencode'] });
 export const STATUS_SECTION_PATH = '/status';
 export const STATUS_SECTION_INTERVAL = 30000;
 export const STATUS_SECTION_TITLE = 'OMOS queues';
-export const CONTRIBUTION_KEYS = Object.freeze(['panel', 'page', 'service', 'statusSection']);
+export const NATIVE_SETTINGS_SECTION_TITLE = 'OMOS configuration';
+export const NATIVE_SETTINGS_FIELD_IDS = Object.freeze([
+  'config-path',
+  'opencode-binary',
+  'server-cwd',
+  'opencode-config-dir',
+  'prefer-host-picker',
+]);
+export const CONTRIBUTION_KEYS = Object.freeze(['panel', 'page', 'service', 'statusSection', 'settings']);
 export const BUILD_SCRIPTS = Object.freeze([
   'build', 'build:page', 'build:service', 'check', 'check:sdk', 'check:syntax', 'package', 'test',
 ]);
+
+const SETTING_ID = /^[a-z][a-z0-9-]*$/;
+const SETTING_ID_MAX = 64;
+const SETTING_LABEL_MAX = 120;
+const SETTING_DESCRIPTION_MAX = 500;
+const SETTING_TEXT_DEFAULT_MAX = 2000;
+const SETTING_SECTIONS_MAX = 8;
+const SETTING_FIELDS_PER_SECTION_MAX = 32;
+const SETTING_FIELDS_TOTAL_MAX = 64;
+const SETTING_SELECT_OPTIONS_MAX = 50;
+const RESERVED_SETTING_IDS = new Set(['constructor', 'prototype']);
+
+/** Validate contributes.settings against OpenChamber settings-schemas.ts rules. */
+export function settingsSchemaProblems(sections) {
+  const problems = [];
+  if (!Array.isArray(sections) || sections.length < 1 || sections.length > SETTING_SECTIONS_MAX) {
+    problems.push(`contributes.settings must list 1 to ${SETTING_SECTIONS_MAX} sections.`);
+    return problems;
+  }
+  const seenIds = new Set();
+  for (const [sectionIndex, section] of sections.entries()) {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) {
+      problems.push(`contributes.settings[${sectionIndex}] must be an object.`);
+      continue;
+    }
+    const sectionKeys = Object.keys(section).sort();
+    if (!same(sectionKeys, ['fields', 'title'])) {
+      problems.push(`contributes.settings[${sectionIndex}] must declare only title and fields.`);
+    }
+    const title = typeof section.title === 'string' ? section.title.trim() : '';
+    if (!title || title.length > SETTING_LABEL_MAX) {
+      problems.push(`contributes.settings[${sectionIndex}].title must be 1 to ${SETTING_LABEL_MAX} characters.`);
+    }
+    if (!Array.isArray(section.fields) || section.fields.length < 1 || section.fields.length > SETTING_FIELDS_PER_SECTION_MAX) {
+      problems.push(`contributes.settings[${sectionIndex}].fields must list 1 to ${SETTING_FIELDS_PER_SECTION_MAX} fields.`);
+      continue;
+    }
+    for (const [fieldIndex, field] of section.fields.entries()) {
+      const prefix = `contributes.settings[${sectionIndex}].fields[${fieldIndex}]`;
+      if (!field || typeof field !== 'object' || Array.isArray(field)) {
+        problems.push(`${prefix} must be an object.`);
+        continue;
+      }
+      if (typeof field.id !== 'string' || !SETTING_ID.test(field.id)
+        || field.id.length > SETTING_ID_MAX || RESERVED_SETTING_IDS.has(field.id)) {
+        problems.push(`${prefix}.id must match /^[a-z][a-z0-9-]*$/ (max ${SETTING_ID_MAX}, not reserved).`);
+      } else if (seenIds.has(field.id)) {
+        problems.push(`${prefix}.id "${field.id}" must be unique across sections.`);
+      } else {
+        seenIds.add(field.id);
+      }
+      const label = typeof field.label === 'string' ? field.label.trim() : '';
+      if (!label || label.length > SETTING_LABEL_MAX) {
+        problems.push(`${prefix}.label must be 1 to ${SETTING_LABEL_MAX} characters.`);
+      }
+      if (field.description !== undefined) {
+        const description = typeof field.description === 'string' ? field.description.trim() : '';
+        if (!description || description.length > SETTING_DESCRIPTION_MAX) {
+          problems.push(`${prefix}.description must be 1 to ${SETTING_DESCRIPTION_MAX} characters.`);
+        }
+      }
+      if (field.type === 'text') {
+        const allowed = ['id', 'label', 'description', 'type', 'secret', 'default'];
+        if (Object.keys(field).some(key => !allowed.includes(key))) {
+          problems.push(`${prefix} has unsupported text field keys.`);
+        }
+        if (field.secret !== undefined && field.secret !== true) {
+          problems.push(`${prefix}.secret must be true or omitted.`);
+        }
+        if (field.default !== undefined && (typeof field.default !== 'string' || field.default.length > SETTING_TEXT_DEFAULT_MAX)) {
+          problems.push(`${prefix}.default must be a string up to ${SETTING_TEXT_DEFAULT_MAX} characters.`);
+        }
+        if (field.secret === true && field.default !== undefined) {
+          problems.push(`${prefix}: secret text fields cannot declare a default.`);
+        }
+      } else if (field.type === 'boolean') {
+        const allowed = ['id', 'label', 'description', 'type', 'default'];
+        if (Object.keys(field).some(key => !allowed.includes(key))) {
+          problems.push(`${prefix} has unsupported boolean field keys.`);
+        }
+        if (field.default !== undefined && typeof field.default !== 'boolean') {
+          problems.push(`${prefix}.default must be a boolean.`);
+        }
+      } else if (field.type === 'select') {
+        const allowed = ['id', 'label', 'description', 'type', 'options', 'default'];
+        if (Object.keys(field).some(key => !allowed.includes(key))) {
+          problems.push(`${prefix} has unsupported select field keys.`);
+        }
+        if (!Array.isArray(field.options) || field.options.length < 1 || field.options.length > SETTING_SELECT_OPTIONS_MAX) {
+          problems.push(`${prefix}.options must list 1 to ${SETTING_SELECT_OPTIONS_MAX} options.`);
+        } else {
+          const values = new Set();
+          for (const option of field.options) {
+            if (!option || typeof option !== 'object' || Array.isArray(option)
+              || !same(Object.keys(option).sort(), ['label', 'value'])
+              || typeof option.value !== 'string' || !option.value.trim() || option.value.trim().length > SETTING_LABEL_MAX
+              || typeof option.label !== 'string' || !option.label.trim() || option.label.trim().length > SETTING_LABEL_MAX) {
+              problems.push(`${prefix}.options entries must be { value, label } with 1 to ${SETTING_LABEL_MAX} chars.`);
+              break;
+            }
+            if (values.has(option.value)) {
+              problems.push(`${prefix}.options values must be unique.`);
+              break;
+            }
+            values.add(option.value);
+          }
+          if (field.default !== undefined && (typeof field.default !== 'string' || !values.has(field.default))) {
+            problems.push(`${prefix}.default must match one of the select option values.`);
+          }
+        }
+      } else {
+        problems.push(`${prefix}.type must be text, boolean or select.`);
+      }
+    }
+  }
+  if (seenIds.size > SETTING_FIELDS_TOTAL_MAX) {
+    problems.push(`contributes.settings must declare at most ${SETTING_FIELDS_TOTAL_MAX} fields total.`);
+  }
+  return problems;
+}
 
 const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 
@@ -50,7 +178,7 @@ export function manifestProblems(document) {
   const contributes = manifest.contributes ?? {};
   const keys = Object.keys(contributes).sort();
   add(same(keys, [...CONTRIBUTION_KEYS].sort()),
-    `contributes must declare panel, page, service and statusSection only (found: ${keys.join(', ') || 'none'}).`);
+    `contributes must declare panel, page, service, statusSection and settings only (found: ${keys.join(', ') || 'none'}).`);
 
   const panel = contributes.panel ?? {};
   add(same(Object.keys(panel).sort(), ['icon', 'id', 'name']),
@@ -75,6 +203,20 @@ export function manifestProblems(document) {
     source: { path: STATUS_SECTION_PATH, interval: STATUS_SECTION_INTERVAL },
     title: STATUS_SECTION_TITLE,
   }), `contributes.statusSection must be {"source":{"path":"${STATUS_SECTION_PATH}","interval":${STATUS_SECTION_INTERVAL}},"title":"${STATUS_SECTION_TITLE}"}.`);
+
+  const settingsProblems = settingsSchemaProblems(contributes.settings);
+  problems.push(...settingsProblems);
+  if (settingsProblems.length === 0) {
+    const sections = contributes.settings;
+    add(sections.length === 1 && sections[0].title === NATIVE_SETTINGS_SECTION_TITLE,
+      `contributes.settings must declare one "${NATIVE_SETTINGS_SECTION_TITLE}" section.`);
+    const fieldIds = sections[0]?.fields?.map(field => field.id) ?? [];
+    add(same(fieldIds, [...NATIVE_SETTINGS_FIELD_IDS]),
+      `contributes.settings fields must be exactly ${NATIVE_SETTINGS_FIELD_IDS.join(', ')}.`);
+    const pickerField = sections[0]?.fields?.find(field => field.id === 'prefer-host-picker');
+    add(pickerField?.type === 'boolean' && pickerField?.default === false,
+      'contributes.settings prefer-host-picker must be a boolean defaulting to false.');
+  }
 
   const scripts = document.scripts ?? {};
   for (const name of BUILD_SCRIPTS) add(typeof scripts[name] === 'string' && scripts[name].length > 0,

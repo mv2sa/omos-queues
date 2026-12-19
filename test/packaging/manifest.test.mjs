@@ -6,9 +6,10 @@ import test from 'node:test';
 import { parse as parseJsonc } from 'jsonc-parser';
 
 import {
-  API_VERSION, CONTRIBUTION_KEYS, ENGINE, EXTENSION_ID, PACKAGE_NAME, PAGE_ENTRY,
-  PAGE_TITLE, SDK_VERSION, SERVICE_ENTRY, STATUS_SECTION_INTERVAL, STATUS_SECTION_PATH,
-  STATUS_SECTION_TITLE, manifestProblems, readManifest,
+  API_VERSION, CONTRIBUTION_KEYS, ENGINE, EXTENSION_ID, NATIVE_SETTINGS_FIELD_IDS,
+  NATIVE_SETTINGS_SECTION_TITLE, PACKAGE_NAME, PAGE_ENTRY, PAGE_TITLE, SDK_VERSION,
+  SERVICE_ENTRY, STATUS_SECTION_INTERVAL, STATUS_SECTION_PATH, STATUS_SECTION_TITLE,
+  manifestProblems, readManifest, settingsSchemaProblems,
 } from '../../scripts/lib/manifest.mjs';
 import { PAYLOAD_FILES } from '../../scripts/lib/payload.mjs';
 import { REPO_ROOT, createFixture } from './helpers/fixture.mjs';
@@ -27,7 +28,7 @@ test('package.json keeps the supported private identity and manifest', async () 
   assert.deepEqual(manifest.engines, { openchamber: ENGINE });
   assert.equal(manifest.engines.openchamber, '>=2.7.1');
 
-  assert.deepEqual(Object.keys(manifest.contributes).sort(), [...CONTRIBUTION_KEYS].sort());
+  assert.deepEqual(Object.keys(document.openchamber.contributes).sort(), [...CONTRIBUTION_KEYS].sort());
   const { panel, page, service, statusSection } = manifest.contributes;
   assert.deepEqual(panel, { id: EXTENSION_ID, name: PAGE_TITLE, icon: 'stack' });
   assert.equal('entry' in panel, false, 'panel is identity only; the page names its own entry');
@@ -41,7 +42,12 @@ test('package.json keeps the supported private identity and manifest', async () 
     source: { path: STATUS_SECTION_PATH, interval: STATUS_SECTION_INTERVAL },
     title: STATUS_SECTION_TITLE,
   });
-  assert.equal(CONTRIBUTION_KEYS.length, 4, 'only panel, page, service and statusSection are allowed');
+  const nativeSettings = document.openchamber.contributes.settings;
+  assert.deepEqual(settingsSchemaProblems(nativeSettings), []);
+  assert.equal(nativeSettings.length, 1);
+  assert.equal(nativeSettings[0].title, NATIVE_SETTINGS_SECTION_TITLE);
+  assert.deepEqual(nativeSettings[0].fields.map(field => field.id), [...NATIVE_SETTINGS_FIELD_IDS]);
+  assert.equal(CONTRIBUTION_KEYS.length, 5, 'only panel, page, service, statusSection and settings are allowed');
 });
 
 test('the manifest identity check refuses drift in every direction', async () => {
@@ -65,6 +71,11 @@ test('the manifest identity check refuses drift in every direction', async () =>
     ['statusSection path', (copy) => { copy.openchamber.contributes.statusSection.source.path = '/other'; }],
     ['statusSection interval', (copy) => { copy.openchamber.contributes.statusSection.source.interval = 5000; }],
     ['statusSection title', (copy) => { copy.openchamber.contributes.statusSection.title = 'Other'; }],
+    ['settings missing', (copy) => { delete copy.openchamber.contributes.settings; }],
+    ['settings reserved id', (copy) => { copy.openchamber.contributes.settings[0].fields[0].id = 'constructor'; }],
+    ['settings secret default', (copy) => { copy.openchamber.contributes.settings[0].fields[0].secret = true; copy.openchamber.contributes.settings[0].fields[0].default = 'x'; }],
+    ['settings unknown key', (copy) => { copy.openchamber.contributes.settings[0].fields[0].placeholder = '/path'; }],
+    ['settings prefer-host-picker default', (copy) => { copy.openchamber.contributes.settings[0].fields[4].default = true; }],
     ['extra dependency', (copy) => { copy.dependencies.zod = '4.6.7'; }],
     ['devDependency', (copy) => { copy.devDependencies = { typescript: '5.0.0' }; }],
     ['test script', (copy) => { copy.scripts.test = 'node --test "test/page/*.test.mjs"'; }],

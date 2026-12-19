@@ -1,11 +1,15 @@
-// Zero-iframe Work Status view builder and configuration readiness mapper.
-// Outputs are strictly bounded generic summaries: never include raw config text,
-// preset names, prompts, local file paths, model IDs, or secrets.
+// Zero-iframe Work Status view builder, locale timestamp formatter, and
+// configuration readiness mapper. Outputs are strictly bounded generic
+// summaries: never include raw config text, preset names, prompts, local file
+// paths, model IDs, or secrets.
 import fs from 'node:fs';
+import { isOpenChamberLocale } from '@openchamber/sdk';
 import { readConfigDocument } from './config.js';
 import { ServiceError } from './errors.js';
 
 const MAX_SUMMARY = 60;
+const MAX_VALUE = 80;
+const MAX_TOOLTIP = 200;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const NEEDS_CONFIG_MESSAGES = Object.freeze({
@@ -15,6 +19,7 @@ const NEEDS_CONFIG_MESSAGES = Object.freeze({
   CONFIG_DUPLICATE_KEYS: 'OMOS configuration file has duplicate keys. Fix the file before editing.',
   CONFIG_TOO_LARGE: 'OMOS configuration file exceeds the 2 MiB editing limit.',
   SETTINGS_CORRUPT: 'Saved OMOS queues settings could not be read. Fix or remove settings.json in the extension data folder.',
+  INVALID_NATIVE_SETTINGS: 'OMOS queues Extension Settings contain an invalid path or executable. Check Settings -> Extensions -> OMOS queues.',
 });
 
 const STATUS_ERROR_LABELS = Object.freeze({
@@ -30,6 +35,8 @@ const STATUS_ERROR_LABELS = Object.freeze({
     hint: 'The configured global OMOS file exceeds the 2 MiB editing limit.' },
   SETTINGS_CORRUPT: { value: 'Settings error', dot: 'error', tone: 'error', summary: 'OMOS · Config error',
     hint: 'Saved extension settings are unreadable. Fix or remove settings.json in the service data folder.' },
+  INVALID_NATIVE_SETTINGS: { value: 'Invalid settings', dot: 'error', tone: 'error', summary: 'OMOS · Settings error',
+    hint: 'Check paths and executable in OpenChamber Extension Settings for OMOS queues.' },
 });
 
 export function needsConfigurationMessage(error) {
@@ -37,6 +44,29 @@ export function needsConfigurationMessage(error) {
   return typeof code === 'string' && Object.hasOwn(NEEDS_CONFIG_MESSAGES, code)
     ? NEEDS_CONFIG_MESSAGES[code]
     : null;
+}
+
+export function normalizeLocale(locale) {
+  if (typeof locale !== 'string') return 'en';
+  const trimmed = locale.trim();
+  if (!trimmed || !isOpenChamberLocale(trimmed)) return 'en';
+  try {
+    return Intl.getCanonicalLocales(trimmed)[0] ?? 'en';
+  } catch {
+    return 'en';
+  }
+}
+
+export function formatStatusTimestamp(value, locale = 'en') {
+  if (value === null || value === undefined) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const tag = normalizeLocale(locale);
+  try {
+    return new Intl.DateTimeFormat(tag, { dateStyle: 'short', timeStyle: 'short' }).format(date);
+  } catch {
+    return new Intl.DateTimeFormat('en', { dateStyle: 'short', timeStyle: 'short' }).format(date);
+  }
 }
 
 /**
@@ -75,7 +105,24 @@ function clampSummary(text) {
   return clean.length <= MAX_SUMMARY ? clean : clean.slice(0, MAX_SUMMARY).trim();
 }
 
-export function buildStatusView({ configResult = null, configError = null, draftsList = null, draftsError = null } = {}) {
+function latestTimestamp(list) {
+  let best = null;
+  for (const item of list) {
+    if (item?.updatedAt === undefined || item?.updatedAt === null) continue;
+    const ms = Date.parse(item.updatedAt);
+    if (Number.isFinite(ms) && (best === null || ms > best)) best = ms;
+  }
+  return best;
+}
+
+export function buildStatusView({
+  configResult = null,
+  configError = null,
+  draftsList = null,
+  draftsError = null,
+  locale = 'en',
+  checkedAt = null,
+} = {}) {
   const rows = [];
   let summary = 'OMOS · Ready';
 
@@ -127,7 +174,7 @@ export function buildStatusView({ configResult = null, configError = null, draft
     summary = info.summary;
   }
 
-  let matchingDrafts = 0;
+  let matchingDrafts = [];
   let totalDrafts = 0;
   if (draftsError) {
     rows.push({
@@ -143,9 +190,9 @@ export function buildStatusView({ configResult = null, configError = null, draft
     const list = Array.isArray(draftsList) ? draftsList : [];
     totalDrafts = list.length;
     if (configResult?.targetPath) {
-      matchingDrafts = list.filter(draft => draft?.targetPath === configResult.targetPath).length;
+      matchingDrafts = list.filter(draft => draft?.targetPath === configResult.targetPath);
     }
-    const otherDrafts = totalDrafts - matchingDrafts;
+    const otherDrafts = totalDrafts - matchingDrafts.length;
     if (totalDrafts === 0) {
       rows.push({
         kind: 'line',
@@ -154,30 +201,54 @@ export function buildStatusView({ configResult = null, configError = null, draft
         value: 'None',
         valueTone: 'muted',
       });
-    } else if (matchingDrafts > 0) {
+    } else if (matchingDrafts.length > 0) {
       const draftRow = {
         kind: 'line',
         id: 'drafts',
         label: 'Drafts',
         dot: 'warning',
-        value: `${matchingDrafts} pending`,
+        value: `${matchingDrafts.length} pending`,
         valueTone: 'warning',
       };
       if (otherDrafts > 0) {
         draftRow.badge = { label: `+${otherDrafts} other`, tone: 'muted' };
       }
+      const latest = latestTimestamp(matchingDrafts);
+      const formattedLatest = latest !== null ? formatStatusTimestamp(latest, locale) : '';
+      if (formattedLatest) {
+        draftRow.tooltip = `Latest draft updated ${formattedLatest}`.slice(0, MAX_TOOLTIP);
+      }
       rows.push(draftRow);
       if (configResult) summary = 'OMOS · Draft pending';
     } else {
-      rows.push({
+      const draftRow = {
         kind: 'line',
         id: 'drafts',
         label: 'Drafts',
         dot: 'info',
         value: `${totalDrafts} stored`,
         valueTone: 'info',
-      });
+      };
+      const latest = latestTimestamp(list);
+      const formattedLatest = latest !== null ? formatStatusTimestamp(latest, locale) : '';
+      if (formattedLatest) {
+        draftRow.tooltip = `Latest draft updated ${formattedLatest}`.slice(0, MAX_TOOLTIP);
+      }
+      rows.push(draftRow);
       if (configResult) summary = 'OMOS · Drafts stored';
+    }
+  }
+
+  if (checkedAt !== null) {
+    const formattedChecked = formatStatusTimestamp(checkedAt, locale).slice(0, MAX_VALUE);
+    if (formattedChecked) {
+      rows.push({
+        kind: 'line',
+        id: 'checked',
+        label: 'Checked',
+        value: formattedChecked,
+        valueTone: 'muted',
+      });
     }
   }
 

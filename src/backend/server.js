@@ -5,8 +5,11 @@ import path from 'node:path';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   OPENCHAMBER_HOST_CALLBACK_URL_ENV,
+  OPENCHAMBER_LOCALE_ENV,
+  OPENCHAMBER_LOCALE_HEADER,
   SERVICE_STATUS_MESSAGE_MAX,
   createServiceHost,
+  isOpenChamberLocale,
 } from '@openchamber/sdk';
 import { createSettingsStore } from './settings.js';
 import { ensurePrivateDir } from './store.js';
@@ -257,10 +260,58 @@ export function createServiceServer({
     return { state, scope };
   }
 
-  // A regular config snapshot only reads config and the primary-slot projection.
-  function configSnapshot() {
+  async function readNativeSettingsRaw() {
+    if (closed || !serviceHost || typeof serviceHost.readSettings !== 'function') return null;
     try {
-      const { state } = current();
+      const raw = await serviceHost.readSettings();
+      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function syncNativeSettings() {
+    const raw = await readNativeSettingsRaw();
+    if (raw === null) return current();
+    try {
+      const synced = settingsStore.syncHostSettings(raw);
+      const scope = scopeKey(synced.settings, synced.generation);
+      if (synced.changed) {
+        targetResolver.reset();
+        previews.clear();
+        catalog.setScope(scope);
+      }
+      return { state: synced, scope };
+    } catch (error) {
+      targetResolver.reset();
+      previews.clear();
+      const hint = needsConfigurationMessage(error);
+      if (hint) reportNeedsConfiguration(hint);
+      throw error;
+    }
+  }
+
+  async function resolveRequestLocale(request, url) {
+    const queryLocale = url.searchParams.get('locale');
+    if (queryLocale && isOpenChamberLocale(queryLocale)) return queryLocale;
+    const headerValue = request.headers[OPENCHAMBER_LOCALE_HEADER];
+    const headerLocale = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+    if (headerLocale && isOpenChamberLocale(headerLocale)) return headerLocale;
+    if (!closed && serviceHost && typeof serviceHost.readLocale === 'function') {
+      try {
+        const hostLocale = await serviceHost.readLocale();
+        if (hostLocale && isOpenChamberLocale(hostLocale)) return hostLocale;
+      } catch { /* fall back to process env or en */ }
+    }
+    const envLocale = env[OPENCHAMBER_LOCALE_ENV];
+    if (envLocale && isOpenChamberLocale(envLocale)) return envLocale;
+    return 'en';
+  }
+
+  // A regular config snapshot only reads config and the primary-slot projection.
+  async function configSnapshot() {
+    try {
+      const { state } = await syncNativeSettings();
       const target = targetResolver.resolve(state.settings, state.generation);
       const document = readConfigDocument(target);
       reportNeedsConfiguration(null);
@@ -277,11 +328,12 @@ export function createServiceServer({
     }
   }
 
-  function readStatusView() {
+  async function readStatusView(locale = 'en') {
     let configResult = null;
     let configError = null;
     try {
-      const state = settingsStore.peek();
+      const rawNative = await readNativeSettingsRaw();
+      const state = settingsStore.peek(rawNative);
       configResult = probeConfigForStatus(state.settings);
       reportNeedsConfiguration(null);
     } catch (error) {
@@ -296,7 +348,14 @@ export function createServiceServer({
     } catch (error) {
       draftsError = error;
     }
-    return buildStatusView({ configResult, configError, draftsList, draftsError });
+    return buildStatusView({
+      configResult,
+      configError,
+      draftsList,
+      draftsError,
+      locale,
+      checkedAt: now(),
+    });
   }
 
   function marketplaceUnavailable() {
@@ -350,7 +409,8 @@ export function createServiceServer({
 
     if (routePath === '/status') {
       if (method === 'GET') {
-        sendJson(response, 200, readStatusView());
+        const locale = await resolveRequestLocale(request, url);
+        sendJson(response, 200, await readStatusView(locale));
         return;
       }
       if (method === 'POST') {
@@ -364,7 +424,8 @@ export function createServiceServer({
           });
           return;
         }
-        sendJson(response, 200, readStatusView());
+        const locale = await resolveRequestLocale(request, url);
+        sendJson(response, 200, await readStatusView(locale));
         return;
       }
       throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET or POST.');
@@ -372,11 +433,22 @@ export function createServiceServer({
 
     if (routePath === '/settings') {
       if (method === 'GET') {
-        const { state } = current();
+        let state;
+        let nativeSettingsError = null;
+        try {
+          ({ state } = await syncNativeSettings());
+        } catch (error) {
+          if (error?.code !== 'INVALID_NATIVE_SETTINGS') throw error;
+          ({ state } = current());
+          nativeSettingsError = error.message;
+        }
         sendJson(response, 200, {
           settings: state.settings,
           generation: state.generation,
           customModelContext: state.customModelContext,
+          preferHostPicker: state.preferHostPicker,
+          hostManagedFields: state.hostManagedFields,
+          ...(nativeSettingsError ? { nativeSettingsError } : {}),
         });
         return;
       }
@@ -388,17 +460,30 @@ export function createServiceServer({
         targetResolver.reset();
         previews.clear();
         catalog.setScope(scopeKey(saved.settings, saved.generation));
+        let active = saved;
+        let nativeSettingsError = null;
         try {
-          probeConfigForStatus(saved.settings);
-          reportNeedsConfiguration(null);
+          ({ state: active } = await syncNativeSettings());
         } catch (error) {
-          const hint = needsConfigurationMessage(error);
-          if (hint) reportNeedsConfiguration(hint);
+          if (error?.code !== 'INVALID_NATIVE_SETTINGS') throw error;
+          nativeSettingsError = error.message;
+        }
+        if (!nativeSettingsError) {
+          try {
+            probeConfigForStatus(active.settings);
+            reportNeedsConfiguration(null);
+          } catch (error) {
+            const hint = needsConfigurationMessage(error);
+            if (hint) reportNeedsConfiguration(hint);
+          }
         }
         sendJson(response, 200, {
-          settings: saved.settings,
-          generation: saved.generation,
-          customModelContext: saved.customModelContext,
+          settings: active.settings,
+          generation: active.generation,
+          customModelContext: active.customModelContext,
+          preferHostPicker: active.preferHostPicker,
+          hostManagedFields: active.hostManagedFields,
+          ...(nativeSettingsError ? { nativeSettingsError } : {}),
         });
         return;
       }
@@ -430,7 +515,7 @@ export function createServiceServer({
     if (routePath === '/marketplace/config') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
       requireNoQuery(url, 'The marketplace config endpoint');
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       const target = targetResolver.resolve(state.settings, state.generation);
       const document = readConfigDocument(target);
       const catalog = marketplaceStore().snapshot();
@@ -450,7 +535,7 @@ export function createServiceServer({
 
     if (routePath === '/config') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
-      sendJson(response, 200, configSnapshot());
+      sendJson(response, 200, await configSnapshot());
       return;
     }
 
@@ -458,7 +543,7 @@ export function createServiceServer({
       if (method !== 'POST') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use POST.');
       const body = await readJsonBody(request);
       requireKeys(body, ['baseHash', 'generation', 'changes', 'marketplace', 'primaryCreations']);
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       const generation = requireString(body, 'generation');
       if (generation !== state.generation) {
         throw new ServiceError(409, 'TARGET_CHANGED',
@@ -536,7 +621,7 @@ export function createServiceServer({
       const body = await readJsonBody(request);
       requireKeys(body, ['previewToken']);
       const tokenValue = requireString(body, 'previewToken');
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       const preview = previews.get(tokenValue);
       if (!preview) {
         throw new ServiceError(409, 'PREVIEW_INVALID',
@@ -607,7 +692,7 @@ export function createServiceServer({
       // a temporarily missing file must not leave the old token alive.
       if (typeof body.previewToken === 'string') previews.delete(body.previewToken);
       const generation = requireString(body, 'generation');
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       if (generation !== state.generation) {
         throw new ServiceError(409, 'TARGET_CHANGED',
           'The config target or settings changed. Reload before reconciling.');
@@ -632,7 +717,7 @@ export function createServiceServer({
 
     if (routePath === '/models') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
-      const { state, scope } = current();
+      const { state, scope } = await syncNativeSettings();
       sendJson(response, 200, { ...catalog.status(state.settings, scope), pushAvailable: hostPushSupported });
       return;
     }
@@ -641,7 +726,7 @@ export function createServiceServer({
       if (method !== 'POST') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use POST.');
       const body = await readJsonBody(request);
       requireKeys(body, []);
-      const { state, scope } = current();
+      const { state, scope } = await syncNativeSettings();
       sendJson(response, 200, { ...catalog.refresh(state.settings, scope), pushAvailable: hostPushSupported });
       return;
     }
@@ -673,7 +758,7 @@ export function createServiceServer({
       }
       if (method === 'POST') {
         const body = await readJsonBody(request);
-        const { state } = current();
+        const { state } = await syncNativeSettings();
         const target = targetResolver.resolve(state.settings, state.generation);
         sendJson(response, 200, drafts.save(body, { targetPath: target.path }));
         return;

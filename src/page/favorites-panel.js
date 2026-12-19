@@ -1,5 +1,6 @@
 import { mountButton, mountTextField } from '@openchamber/sdk/ui';
 import { modelRefId, favoriteButtonProps } from './favorites.js';
+import { formatLocaleTimestamp } from './controller.js';
 
 const el = (tag, className = '', text) => {
   const node = document.createElement(tag); node.className = className;
@@ -11,9 +12,9 @@ function action(root, label, onClick) {
   const handle = mountButton(slot, { label, onClick, variant: 'outline', size: 'sm' });
   return { slot, handle, button: slot.querySelector('button') };
 }
-const stamp = value => {
-  if (value === null || value === undefined) return 'Unknown';
-  const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Unknown' : date.toLocaleString();
+const stamp = (value, locale) => {
+  const formatted = formatLocaleTimestamp(value, locale);
+  return formatted || 'Unknown';
 };
 export function favoritesStatus(local) {
   return local.readError || local.writeError || (local.reading ? 'Reading extension favorites'
@@ -22,7 +23,7 @@ export function favoritesStatus(local) {
         : `${local.record.models.length} extension ${local.record.models.length === 1 ? 'favorite' : 'favorites'}` : 'Extension favorites have not loaded');
 }
 
-export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImport, onDirtyChange = () => {} }) {
+export function mountFavoritesPanel(root, { favorites, source, getCatalog, getLocale = () => undefined, onImport, onDirtyChange = () => {} }) {
   const localStatus = el('p', 'favorites-status'); localStatus.setAttribute('role', 'status');
   const retryActions = el('div', 'inline-actions');
   const retryRead = action(retryActions, 'Retry favorites read', () => { void favorites.load({ retry: true }); });
@@ -122,7 +123,8 @@ export function mountFavoritesPanel(root, { favorites, source, getCatalog, onImp
     staleNotice.hidden = !stale;
     staleNotice.textContent = stale ? `Stale read. ${good.favoriteModels.length ? 'Showing the previous preview.' : 'The previous preview was empty.'}` : '';
     metadata.hidden = !good;
-    metadata.textContent = good ? `Read ${stamp(good.readAt)} · Profile updated ${stamp(good.updatedAt)}` : '';
+    const locale = getLocale();
+    metadata.textContent = good ? `Read ${stamp(good.readAt, locale)} · Profile updated ${stamp(good.updatedAt, locale)}` : '';
     const nextPreview = JSON.stringify([good?.favoriteModels, stale]);
     if (nextPreview !== previewSignature) {
       previewSignature = nextPreview; preview.replaceChildren();

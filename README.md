@@ -31,7 +31,7 @@ You need OpenChamber 2.7.1 or later with local extension services allowed, OpenC
 
 [Watch the ZIP upload and first launch](docs/SCREENSHOTS.md#install-the-zip). This repository provides source only; you can't install `main` directly as a Git extension.
 
-Open **OMOS queues → Settings** to confirm the global config path and OpenCode executable. If model enumeration needs a particular server working directory or OpenCode configuration directory, set those explicitly. A global preset default is not necessarily the effective model of a running session; project configuration can override it.
+Open **OMOS queues → Settings** (or **Settings → Extensions → OMOS queues** on OpenChamber builds supporting native extension settings) to confirm the global config path, OpenCode executable, and whether to prefer OpenChamber's native model picker. If model enumeration needs a particular server working directory or OpenCode configuration directory, set those explicitly. A global preset default is not necessarily the effective model of a running session; project configuration can override it.
 
 **Trust boundary:** the service runs with the connected OpenChamber server user's permissions. It is not a sandbox. Its settings choose which server files to read or edit and which executable to run with the `models` argument. Only enable it where everyone who can operate it is trusted with that access. Files, favorites and drafts are scoped to that server instance.
 

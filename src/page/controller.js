@@ -1,4 +1,4 @@
-import { GUEST_MODEL_ID_MAX, GUEST_MODEL_PROVIDER_ID_MAX } from '@openchamber/sdk';
+import { GUEST_MODEL_ID_MAX, GUEST_MODEL_PROVIDER_ID_MAX, isOpenChamberLocale } from '@openchamber/sdk';
 import {
   clone, dirtyGroups, editLimit, isDirty, validModels, validModelId, replaceModels, makeDraft, validateChanges,
   confirmPaste, marketplaceSelectionCount,
@@ -464,4 +464,64 @@ export function createCatalogRequestRunner({ targetFence, catalogFence = createR
       })();
     },
   };
+}
+
+export function normalizeHostLocale(locale) {
+  if (typeof locale !== 'string') return undefined;
+  const trimmed = locale.trim();
+  if (!trimmed || !isOpenChamberLocale(trimmed)) return undefined;
+  try {
+    return Intl.getCanonicalLocales(trimmed)[0];
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatLocaleTimestamp(value, locale) {
+  if (value === null || value === undefined) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const resolved = normalizeHostLocale(locale);
+  if (resolved) {
+    try {
+      return new Intl.DateTimeFormat(resolved, { dateStyle: 'short', timeStyle: 'short' }).format(date);
+    } catch { /* fall through to runtime locale */ }
+  }
+  return date.toLocaleString();
+}
+
+export function parsePageHostSettings(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const text = key => (typeof source[key] === 'string' ? source[key].trim() : '');
+  const configPath = text('config-path');
+  const opencodeBinary = text('opencode-binary');
+  const serverCwd = text('server-cwd');
+  const opencodeConfigDir = text('opencode-config-dir');
+  const preferHostPicker = source['prefer-host-picker'] === 'true';
+  return {
+    configPath,
+    opencodeBinary,
+    serverCwd,
+    opencodeConfigDir,
+    preferHostPicker,
+    coreKey: JSON.stringify([configPath, opencodeBinary, serverCwd, opencodeConfigDir]),
+  };
+}
+
+export function hostSettingsReloadDisposition({ editor, operation = '', previousKey = null, nextKey = '' } = {}) {
+  if (previousKey === null) return 'initial';
+  if (previousKey === nextKey) return 'noop';
+  if (operation) return 'defer';
+  if (editor?.unknown || editor?.pendingCommit) return 'blocked-unknown';
+  if (editor && hasPendingEdits(editor)) return 'dirty-warning';
+  return 'reload';
+}
+
+export function shouldDirectHostModelPick({
+  preferHostPicker = false,
+  supportsModelPicker = false,
+  settings = null,
+  customModelContext = null,
+} = {}) {
+  return preferHostPicker === true && canUseHostModelPicker({ supportsModelPicker, settings, customModelContext });
 }

@@ -11,6 +11,13 @@ import { readJsonStore, writeJsonStore } from './store.js';
 export const DEFAULT_CONFIG_NAME = 'oh-my-opencode-slim';
 
 const SETTINGS_KEYS = ['configFile', 'opencodeBin', 'modelCwd', 'opencodeConfigDir'];
+export const NATIVE_SETTING_FIELD_MAP = Object.freeze({
+  'config-path': 'configFile',
+  'opencode-binary': 'opencodeBin',
+  'server-cwd': 'modelCwd',
+  'opencode-config-dir': 'opencodeConfigDir',
+});
+export const NATIVE_PREFER_HOST_PICKER_KEY = 'prefer-host-picker';
 const EXECUTABLE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
 const MAX_PATH = 4096;
 
@@ -78,6 +85,47 @@ export function validateSettings(input) {
   return { configFile, opencodeBin, modelCwd, opencodeConfigDir };
 }
 
+export function parseNativeSettings(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const overrides = {};
+  const overriddenFields = [];
+  for (const [nativeKey, localKey] of Object.entries(NATIVE_SETTING_FIELD_MAP)) {
+    const value = typeof source[nativeKey] === 'string' ? source[nativeKey].trim() : '';
+    if (value.length > 0) {
+      overrides[localKey] = value;
+      overriddenFields.push(localKey);
+    }
+  }
+  const preferHostPicker = source[NATIVE_PREFER_HOST_PICKER_KEY] === 'true';
+  const coreKey = JSON.stringify([
+    overrides.configFile ?? '',
+    overrides.opencodeBin ?? '',
+    overrides.modelCwd ?? '',
+    overrides.opencodeConfigDir ?? '',
+  ]);
+  return {
+    overrides,
+    overriddenFields,
+    hasCoreOverrides: overriddenFields.length > 0,
+    preferHostPicker,
+    coreKey,
+  };
+}
+
+export function mergeNativeSettings(baseSettings, nativeParsed) {
+  const parsed = nativeParsed ?? parseNativeSettings(null);
+  if (!parsed.hasCoreOverrides) return { ...baseSettings };
+  try {
+    return validateSettings({ ...baseSettings, ...parsed.overrides });
+  } catch (error) {
+    throw new ServiceError(
+      400,
+      'INVALID_NATIVE_SETTINGS',
+      `Invalid OpenChamber extension setting: ${error?.message ?? 'Check OMOS queues Extension Settings.'}`,
+    );
+  }
+}
+
 function corruptSettings() {
   return new ServiceError(
     500,
@@ -90,6 +138,11 @@ function corruptSettings() {
 export function createSettingsStore({ dataDir, env = process.env } = {}) {
   const file = path.join(dataDir, 'settings.json');
   let cached = null;
+  let effectiveSettings = null;
+  let effectiveGeneration = null;
+  let lastNativeCoreKey = null;
+  let nativePreferHostPicker = false;
+  let nativeOverriddenFields = [];
 
   function persist(state) {
     const record = {
@@ -146,13 +199,18 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
   // Non-mutating read for automatic background probes (/status): never writes
   // settings.json and never freezes default-file discovery before the editor opens.
   // Once initialized by get()/update(), stay aligned with the active cached target.
-  function peek() {
+  function peek(rawNativeSettings = null) {
+    const parsedNative = rawNativeSettings ? parseNativeSettings(rawNativeSettings) : null;
     if (cached) {
+      const base = cached.settings;
+      const merged = parsedNative ? mergeNativeSettings(base, parsedNative) : { ...(effectiveSettings ?? base) };
       return {
-        settings: { ...cached.settings },
-        generation: cached.generation,
-        explicit: cached.explicit,
-        customModelContext: hasCustomModelContext(cached.settings, env),
+        settings: merged,
+        generation: effectiveGeneration ?? cached.generation,
+        explicit: cached.explicit || Boolean(parsedNative?.hasCoreOverrides),
+        customModelContext: hasCustomModelContext(merged, env),
+        preferHostPicker: parsedNative ? parsedNative.preferHostPicker : nativePreferHostPicker,
+        hostManagedFields: parsedNative ? [...parsedNative.overriddenFields] : [...nativeOverriddenFields],
       };
     }
     let record;
@@ -161,21 +219,33 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
     } catch {
       throw corruptSettings();
     }
-    if (record === null) {
-      const settings = defaultSettings(env);
-      return {
-        settings,
-        generation: null,
-        explicit: false,
-        customModelContext: hasCustomModelContext(settings, env),
-      };
-    }
-    const parsed = parseStored(record);
+    const parsed = record === null ? null : parseStored(record);
+    const base = parsed ? parsed.settings : defaultSettings(env);
+    const explicit = parsed ? parsed.explicit : false;
+    const generation = parsed ? parsed.generation : null;
+    const merged = parsedNative ? mergeNativeSettings(base, parsedNative) : { ...base };
     return {
-      settings: { ...parsed.settings },
-      generation: parsed.generation,
-      explicit: parsed.explicit,
-      customModelContext: hasCustomModelContext(parsed.settings, env),
+      settings: merged,
+      generation,
+      explicit: explicit || Boolean(parsedNative?.hasCoreOverrides),
+      customModelContext: hasCustomModelContext(merged, env),
+      preferHostPicker: parsedNative ? parsedNative.preferHostPicker : false,
+      hostManagedFields: parsedNative ? [...parsedNative.overriddenFields] : [],
+    };
+  }
+
+  function currentView(state, changed = false) {
+    const active = effectiveSettings ?? state.settings;
+    const generation = effectiveGeneration ?? state.generation;
+    return {
+      changed,
+      settings: { ...active },
+      localSettings: { ...state.settings },
+      generation,
+      explicit: state.explicit || nativeOverriddenFields.length > 0,
+      customModelContext: hasCustomModelContext(active, env),
+      preferHostPicker: nativePreferHostPicker,
+      hostManagedFields: [...nativeOverriddenFields],
     };
   }
 
@@ -183,12 +253,34 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
     peek,
     get() {
       const state = load();
-      return {
-        settings: { ...state.settings },
-        generation: state.generation,
-        explicit: state.explicit,
-        customModelContext: hasCustomModelContext(state.settings, env),
-      };
+      return currentView(state, false);
+    },
+    syncHostSettings(rawNativeSettings) {
+      const state = load();
+      const parsed = parseNativeSettings(rawNativeSettings);
+      const previousSettings = effectiveSettings ?? state.settings;
+      if (effectiveGeneration === null) effectiveGeneration = state.generation;
+      if (effectiveSettings === null) effectiveSettings = { ...state.settings };
+      nativePreferHostPicker = parsed.preferHostPicker;
+      let merged;
+      try {
+        merged = mergeNativeSettings(state.settings, parsed);
+      } catch (error) {
+        if (lastNativeCoreKey !== null && lastNativeCoreKey !== parsed.coreKey) {
+          effectiveGeneration = randomUUID();
+        }
+        lastNativeCoreKey = parsed.coreKey;
+        nativeOverriddenFields = [...parsed.overriddenFields];
+        throw error;
+      }
+      const changed = JSON.stringify(merged) !== JSON.stringify(previousSettings);
+      lastNativeCoreKey = parsed.coreKey;
+      nativeOverriddenFields = [...parsed.overriddenFields];
+      effectiveSettings = merged;
+      if (changed) {
+        effectiveGeneration = randomUUID();
+      }
+      return currentView(state, changed);
     },
     update(input) {
       const next = validateSettings(input);
@@ -204,12 +296,11 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
         );
       }
       cached = state;
-      return {
-        settings: { ...next },
-        generation,
-        explicit: true,
-        customModelContext: hasCustomModelContext(next, env),
-      };
+      effectiveSettings = { ...next };
+      effectiveGeneration = generation;
+      lastNativeCoreKey = null;
+      nativeOverriddenFields = [];
+      return currentView(state, true);
     },
   };
 }

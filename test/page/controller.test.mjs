@@ -8,6 +8,8 @@ import {
   canUseHostModelPicker, toGuestModelRef, fromGuestModelRef, runHostModelPick,
   shouldPollCatalog, catalogPollDelayMs, shouldHandleCatalogEvent,
   createCatalogRequestRunner, CATALOG_FALLBACK_POLL_MS, CATALOG_PUSH_WATCHDOG_MS,
+  normalizeHostLocale, formatLocaleTimestamp, parsePageHostSettings,
+  hostSettingsReloadDisposition, shouldDirectHostModelPick,
 } from '../../src/page/controller.js';
 import {
   clone, pathKey, createEditor, replaceModels, snapshot, canDiscardSnapshot,
@@ -811,4 +813,88 @@ test('catalogPollDelayMs uses fast fallback when push is unavailable, bounded wa
   staleRead.resolve({ state: 'ready', flat: ['stale/model'] });
   await thirdRun;
   assert.equal(observed.length, 1);
+});
+
+test('parsePageHostSettings and hostSettingsReloadDisposition protect drafts and unknown outcomes across native setting updates', () => {
+  const baseline = parsePageHostSettings({
+    'config-path': '/srv/omos.jsonc',
+    'opencode-binary': '',
+    'server-cwd': '',
+    'opencode-config-dir': '',
+    'prefer-host-picker': 'false',
+  });
+  assert.equal(baseline.configPath, '/srv/omos.jsonc');
+  assert.equal(baseline.preferHostPicker, false);
+
+  const toggledOnly = parsePageHostSettings({
+    'config-path': '/srv/omos.jsonc',
+    'prefer-host-picker': 'true',
+  });
+  assert.equal(toggledOnly.preferHostPicker, true);
+  assert.equal(toggledOnly.coreKey, baseline.coreKey, 'prefer-host-picker must not change coreKey');
+
+  const retargeted = parsePageHostSettings({
+    'config-path': '/srv/other.jsonc',
+    'prefer-host-picker': 'true',
+  });
+  assert.notEqual(retargeted.coreKey, baseline.coreKey);
+
+  const editor = fixture();
+  assert.equal(hostSettingsReloadDisposition({ editor, previousKey: null, nextKey: baseline.coreKey }), 'initial');
+  assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: toggledOnly.coreKey }), 'noop');
+  assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'reload');
+  assert.equal(hostSettingsReloadDisposition({ editor, operation: 'commit', previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'defer');
+
+  // Dirty editor retains unsaved edits instead of silently reloading.
+  changed(editor);
+  assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'dirty-warning');
+
+  // Unknown save outcome stays blocked until explicitly reconciled or abandoned.
+  editor.unknown = { saved: snapshot(editor) };
+  assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'blocked-unknown');
+  editor.unknown = null;
+  editor.pendingCommit = { saved: snapshot(editor) };
+  assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'blocked-unknown');
+});
+
+test('shouldDirectHostModelPick requires both prefer-host-picker and eligible host picker context', () => {
+  const defaultSettings = {
+    configFile: '/isolated/omos.jsonc',
+    opencodeBin: 'opencode',
+    modelCwd: '/isolated/home',
+    opencodeConfigDir: '',
+  };
+  assert.equal(shouldDirectHostModelPick({
+    preferHostPicker: true, supportsModelPicker: true, settings: defaultSettings, customModelContext: false,
+  }), true);
+  assert.equal(shouldDirectHostModelPick({
+    preferHostPicker: false, supportsModelPicker: true, settings: defaultSettings, customModelContext: false,
+  }), false);
+  assert.equal(shouldDirectHostModelPick({
+    preferHostPicker: true, supportsModelPicker: true, settings: defaultSettings, customModelContext: true,
+  }), false);
+  assert.equal(shouldDirectHostModelPick({
+    preferHostPicker: true, supportsModelPicker: false, settings: defaultSettings, customModelContext: false,
+  }), false);
+});
+
+test('normalizeHostLocale and formatLocaleTimestamp format draft timestamps using the host locale with safe fallback', () => {
+  assert.equal(normalizeHostLocale('pt-br'), 'pt-BR');
+  assert.equal(normalizeHostLocale(' de-DE '), 'de-DE');
+  assert.equal(normalizeHostLocale('not_a_valid_locale!!!'), undefined);
+  assert.equal(normalizeHostLocale(''), undefined);
+
+  const iso = '2026-12-19T14:30:00.000Z';
+  const enFormatted = formatLocaleTimestamp(iso, 'en-US');
+  const deFormatted = formatLocaleTimestamp(iso, 'de-DE');
+  const expectedEn = new Intl.DateTimeFormat('en-US', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(iso));
+  const expectedDe = new Intl.DateTimeFormat('de-DE', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(iso));
+  assert.equal(enFormatted, expectedEn);
+  assert.equal(deFormatted, expectedDe);
+  assert.notEqual(enFormatted, deFormatted);
+
+  // Invalid timestamps return empty string; invalid locale falls back gracefully without throwing.
+  assert.equal(formatLocaleTimestamp('not-a-date', 'en-US'), '');
+  assert.equal(formatLocaleTimestamp(null, 'en-US'), '');
+  assert.ok(formatLocaleTimestamp(iso, 'invalid!!!').length > 0);
 });

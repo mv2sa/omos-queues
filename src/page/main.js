@@ -23,6 +23,8 @@ import {
   jumpToQueue, actionPresentation, pickerViewport, pickerTabWrap,
   canUseHostModelPicker, runHostModelPick, catalogPollDelayMs, shouldHandleCatalogEvent,
   createCatalogRequestRunner,
+  normalizeHostLocale, formatLocaleTimestamp, parsePageHostSettings,
+  hostSettingsReloadDisposition, shouldDirectHostModelPick,
 } from './controller.js';
 import {
   isBuildPrimaryPath, buildQueueExport, parseQueueImport, planQueueImport, applyQueueImport,
@@ -50,6 +52,11 @@ let state = null;
 let settings = null;
 let settingsGeneration = null;
 let customModelContext = null;
+let hostManagedFields = [];
+let hostPreferPickerSetting = null;
+let serverPreferPickerSetting = false;
+let lastHostSettingsCoreKey = null;
+let hostLocale;
 let catalog = { state: 'loading', flat: [], stale: false, error: null, pushAvailable: false };
 let drafts = [];
 let draftId = createDraftId();
@@ -631,11 +638,24 @@ function openPicker(index, adding = false, groupId = state?.selectedId, anchor =
   if (editingLocked() || !group || queueReadOnlyReason(queueViews.get(groupId)?.entry)) return;
   const pending = beginModelPick(state, group.id, index, adding);
   if (!pending) return;
-  showModelPicker(pending, `${group.label} · ${adding ? 'Add position' : 'Position'} ${index + 1}`, anchor);
+  const context = `${group.label} · ${adding ? 'Add position' : 'Position'} ${index + 1}`;
+  if (preferDirectHostPicker() && !hostPickerBusy) {
+    startDirectHostModelPick(pending, context, anchor, adding ? '' : group.models[index]?.id || '');
+    return;
+  }
+  showModelPicker(pending, context, anchor);
 }
 function openMarketplacePicker(preset, packageId, anchor) {
   if (editingLocked()) return;
-  try { showModelPicker(beginMarketplacePick(state, preset, packageId), `${packageId} · Preset ${preset} · New override`, anchor); }
+  try {
+    const pending = beginMarketplacePick(state, preset, packageId);
+    const context = `${packageId} · Preset ${preset} · New override`;
+    if (preferDirectHostPicker() && !hostPickerBusy) {
+      startDirectHostModelPick(pending, context, anchor, '');
+      return;
+    }
+    showModelPicker(pending, context, anchor);
+  }
   catch (error) { message(error.message, 'error'); }
 }
 function openPrimaryPicker(slot, anchor) {
@@ -645,7 +665,12 @@ function openPrimaryPicker(slot, anchor) {
     if (primarySlotAtLimit(entry, state)) throw new Error(primarySlotExplanation(entry, state));
     const pending = beginPrimaryPick(state, slot.preset, slot.agent);
     if (!pending) throw new Error('This preset no longer supports a new Orchestrator override.');
-    showModelPicker(pending, `${primaryName(slot.agent)} · Preset ${slot.preset} · First override`, anchor);
+    const context = `${primaryName(slot.agent)} · Preset ${slot.preset} · First override`;
+    if (preferDirectHostPicker() && !hostPickerBusy) {
+      startDirectHostModelPick(pending, context, anchor, '');
+      return;
+    }
+    showModelPicker(pending, context, anchor);
   } catch (error) { message(error.message, 'error'); }
 }
 function showModelPicker(pending, context, anchor) {
@@ -703,6 +728,52 @@ function scheduleFullViewport() {
     if (ui.dialog.open && documentViewport) sizeFullViewport(ui.dialog, documentViewport);
   });
 }
+function effectivePreferHostPicker() {
+  return hostPreferPickerSetting !== null ? hostPreferPickerSetting : serverPreferPickerSetting;
+}
+function preferDirectHostPicker() {
+  return shouldDirectHostModelPick({
+    preferHostPicker: effectivePreferHostPicker(),
+    supportsModelPicker,
+    settings,
+    customModelContext,
+  });
+}
+function applyPendingModelId(pending, id, onInvalid) {
+  if (pending.kind === 'marketplace' || pending.kind === 'primary') {
+    try {
+      const created = pending.kind === 'primary' ? applyPrimaryPick(state, pending, id) : applyMarketplacePick(state, pending, id);
+      if (!created) throw new Error('The queue or draft changed. Close this picker and choose the override again.');
+      closePicker(false); renderPresentation(); edited(); navigate(created.id);
+      queueViews.get(created.id)?.rows.querySelector('.model-trigger')?.focus();
+    } catch (error) { onInvalid(error.message); }
+    return;
+  }
+  const { index, groupId } = pending;
+  if (!applyModelPick(state, pending, id)) {
+    onInvalid('The model choice is no longer valid for this queue. Close this picker and try again.');
+    return;
+  }
+  closePicker(false);
+  edited({ rebuild: true, groupId, focus: { index, action: 'model' } });
+}
+function startDirectHostModelPick(pending, context, anchor, currentId) {
+  const editorAtStart = state;
+  void runHostModelPick({
+    pickModel: request => host.pickModel(request),
+    currentId,
+    isCurrent: () => Boolean(state && state === editorAtStart && !editingLocked() && !picker),
+    apply: id => applyPendingModelId(pending, id, text => {
+      showModelPicker(pending, context, anchor);
+      pickerError(text);
+    }),
+    onError: text => {
+      showModelPicker(pending, context, anchor);
+      pickerError(text);
+    },
+    onBusy: busy => { hostPickerBusy = busy; updateHostPickerControl(); },
+  });
+}
 function hostModelPickerAvailable() {
   return canUseHostModelPicker({ supportsModelPicker, settings, customModelContext });
 }
@@ -739,22 +810,7 @@ function pickerError(text) {
 }
 function pickModel(id) {
   if (editingLocked() || !picker) return;
-  if (picker.kind === 'marketplace' || picker.kind === 'primary') {
-    try {
-      const created = picker.kind === 'primary' ? applyPrimaryPick(state, picker, id) : applyMarketplacePick(state, picker, id);
-      if (!created) throw new Error('The queue or draft changed. Close this picker and choose the override again.');
-      closePicker(false); renderPresentation(); edited(); navigate(created.id);
-      queueViews.get(created.id)?.rows.querySelector('.model-trigger')?.focus();
-    } catch (error) { pickerError(error.message); }
-    return;
-  }
-  const { index, groupId } = picker;
-  if (!applyModelPick(state, picker, id)) {
-    pickerError('The model choice is no longer valid for this queue. Close this picker and try again.');
-    return;
-  }
-  closePicker(false);
-  edited({ rebuild: true, groupId, focus: { index, action: 'model' } });
+  applyPendingModelId(picker, id, text => pickerError(text));
 }
 function pickerIds() {
   return favoriteFirst(catalogIds(state, catalog.flat, picker?.query || ''), favorites.getState().record.models);
@@ -947,13 +1003,17 @@ async function load() {
       settings = result.settings;
       settingsGeneration = result.generation ?? settingsGeneration;
       customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
-      if (noticeSource === 'settings-error') message('');
+      hostManagedFields = Array.isArray(result.hostManagedFields) ? result.hostManagedFields : [];
+      if (typeof result.preferHostPicker === 'boolean') serverPreferPickerSetting = result.preferHostPicker;
+      if (result.nativeSettingsError) message(result.nativeSettingsError, 'error', 'settings-error');
+      else if (noticeSource === 'settings-error' || noticeSource === 'host-settings-change') message('');
       updateTarget();
       updateHostPickerControl();
       renderCatalog();
     },
     failure(error) {
       customModelContext = null;
+      hostManagedFields = [];
       updateHostPickerControl();
       updateTarget();
       message(`Server settings could not be loaded. ${error.message}`, 'error', 'settings-error');
@@ -1743,6 +1803,45 @@ function requestClose() {
   }, { variant: 'destructive' });
   controls.push(discardBtn);
 }
+function refreshDraftTimestamps() {
+  if (!ui.dialog?.open) return;
+  for (const node of ui.dialogBody.querySelectorAll('[data-draft-timestamp]')) {
+    const raw = node.dataset.draftTimestamp;
+    const timestamp = raw ? formatLocaleTimestamp(raw, hostLocale) : '';
+    node.textContent = [node.dataset.draftDetails, timestamp, node.dataset.draftStatus].filter(Boolean).join(' · ');
+  }
+}
+function applyHostLocale(locale) {
+  const next = normalizeHostLocale(locale);
+  if (next === hostLocale) return;
+  hostLocale = next;
+  if (hostLocale) document.documentElement.lang = hostLocale;
+  favoritesPanel?.update();
+  refreshDraftTimestamps();
+}
+function applyHostSettings(raw) {
+  const parsed = parsePageHostSettings(raw);
+  hostPreferPickerSetting = parsed.preferHostPicker;
+  const disposition = hostSettingsReloadDisposition({
+    editor: state,
+    operation,
+    previousKey: lastHostSettingsCoreKey,
+    nextKey: parsed.coreKey,
+  });
+  lastHostSettingsCoreKey = parsed.coreKey;
+  if (disposition === 'reload') {
+    void load();
+  } else if (disposition === 'dirty-warning') {
+    if (state) state.preview = null;
+    message('Extension settings changed in OpenChamber. Your unsaved draft is retained; reload or discard edits to load the updated target.', 'warning', 'host-settings-change');
+    updateStatus();
+  } else if (disposition === 'blocked-unknown') {
+    message('Extension settings changed in OpenChamber. Check the pending save outcome or open Settings before switching targets.', 'warning', 'host-settings-change');
+    updateStatus();
+  } else if (disposition === 'defer') {
+    message('Extension settings changed in OpenChamber. Reload once the current operation finishes.', 'info', 'host-settings-change');
+  }
+}
 function openDrafts({ focusDraft, scrollTop = 0, returnFocus } = {}) {
   reopenDismissedFor = targetNoticeKey();
   updateReopenNotice();
@@ -1761,8 +1860,14 @@ function openDrafts({ focusDraft, scrollTop = 0, returnFocus } = {}) {
       : status === 'available' ? 'Matches current file' : status === 'different-target' ? 'Different target'
         : status === 'stale' ? 'Stale · does not match the current file' : 'Cannot recover on this baseline';
     const row = el('section', 'recovery-row');
-    const timestamp = inspection.updatedAt !== undefined ? new Date(inspection.updatedAt).toLocaleString() : '';
-    row.append(el('p', 'recovery-path', inspection.targetPath || 'Target details unavailable'), el('p', 'muted', [details, timestamp, statusText].filter(Boolean).join(' · ')));
+    const timestamp = inspection.updatedAt !== undefined ? formatLocaleTimestamp(inspection.updatedAt, hostLocale) : '';
+    const meta = el('p', 'muted', [details, timestamp, statusText].filter(Boolean).join(' · '));
+    if (inspection.updatedAt !== undefined) {
+      meta.dataset.draftTimestamp = String(inspection.updatedAt);
+      meta.dataset.draftDetails = details;
+      meta.dataset.draftStatus = statusText;
+    }
+    row.append(el('p', 'recovery-path', inspection.targetPath || 'Target details unavailable'), meta);
     const actions = slot(row, 'inline-actions');
     const inspect = button(actions, 'Inspect', () => {
       const returnScroll = ui.dialog.scrollTop;
@@ -1815,7 +1920,7 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
   const favoriteDetails = el('details', 'ui-help settings-favorites'); favoriteDetails.open = favoritesOpen;
   favoriteDetails.append(el('summary', '', 'Favorites and profile import'), el('p', '', 'Stars only affect this extension.'));
   const favoriteRoot = slot(favoriteDetails, 'favorites-panel'); ui.dialogBody.append(favoriteDetails);
-  const favoritePanel = mountFavoritesPanel(favoriteRoot, { favorites, source: favoriteSource, getCatalog: () => catalog, onImport: reviewFavoriteImport, onDirtyChange: syncPageDirty });
+  const favoritePanel = mountFavoritesPanel(favoriteRoot, { favorites, source: favoriteSource, getCatalog: () => catalog, getLocale: () => hostLocale, onImport: reviewFavoriteImport, onDirtyChange: syncPageDirty });
   favoritesPanel = favoritePanel;
   dialogCleanup.push({ dispose() { favoritePanel.dispose(); if (favoritesPanel === favoritePanel) favoritesPanel = null; } });
   const marketDetails = el('details', 'ui-help settings-marketplace'); marketDetails.open = marketplaceOpen;
@@ -1844,12 +1949,16 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
     (marketDetails.querySelector('input:not(:disabled)') || marketDetails.querySelector('summary'))?.focus();
   }
   if (favoritesOpen) (favoriteDetails.querySelector('input:not(:disabled)') || favoriteDetails.querySelector('summary'))?.focus();
+  let nativeSettingsError = '';
   try {
     const result = await api('/settings');
     if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
     settings = result.settings;
     settingsGeneration = result.generation ?? settingsGeneration;
     customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
+    hostManagedFields = Array.isArray(result.hostManagedFields) ? result.hostManagedFields : [];
+    if (typeof result.preferHostPicker === 'boolean') serverPreferPickerSetting = result.preferHostPicker;
+    nativeSettingsError = typeof result.nativeSettingsError === 'string' ? result.nativeSettingsError : '';
     updateHostPickerControl();
   } catch (error) {
     if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
@@ -1857,6 +1966,12 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
   }
   if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
   loading.remove();
+  if (nativeSettingsError) dialogError(nativeSettingsError);
+  if (hostManagedFields.length > 0) {
+    const note = el('p', 'status-box', 'One or more fields are currently overridden by OpenChamber Settings -> Extensions -> OMOS queues. Clear them there to use local server settings.');
+    note.dataset.tone = 'info';
+    form.append(note);
+  }
   const values = { configFile: '', opencodeBin: 'opencode', modelCwd: '', opencodeConfigDir: '', ...settings };
   settingsValues = values;
   initialSettingsValues = clone(values);
@@ -1907,6 +2022,8 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
           settings = result.settings;
           settingsGeneration = result.generation ?? null;
           customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
+          hostManagedFields = Array.isArray(result.hostManagedFields) ? result.hostManagedFields : [];
+          if (typeof result.preferHostPicker === 'boolean') serverPreferPickerSetting = result.preferHostPicker;
           updateHostPickerControl();
           if (!unknown) await draftController.remove(oldId);
           closePicker(false);
@@ -2161,6 +2278,8 @@ function mount() {
       void loadCatalog(false, requests.token());
     });
   }
+  host.onLocale?.(applyHostLocale);
+  host.onSettings?.(applyHostSettings);
   renderFavoriteState();
   void favorites.load();
   void favoriteSource.refresh();
@@ -2169,6 +2288,7 @@ function mount() {
 
 host.onReady(createReadyReceiver(ready => {
   applyHostReady(ready, document.documentElement);
+  applyHostLocale(ready.locale);
   hostKeyboard = Number.isFinite(ready.device?.keyboard) ? ready.device.keyboard : 0;
   mobileFormFactor = ['phone', 'tablet'].includes(ready.device?.formFactor);
   supportsPageDirtyGuard = ready.features?.pageDirtyGuard === true;
