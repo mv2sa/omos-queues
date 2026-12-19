@@ -56,8 +56,8 @@ export function probeConfigForStatus(settings) {
   const presets = isObject(document.config.presets)
     ? Object.entries(document.config.presets).filter(([, value]) => isObject(value))
     : [];
-  const rawActive = typeof document.config.preset === 'string' ? document.config.preset.trim() : '';
-  const hasNamedActive = Boolean(rawActive);
+  const rawActive = typeof document.config.preset === 'string' ? document.config.preset : '';
+  const hasNamedActive = rawActive.length > 0;
   const activeExists = hasNamedActive && isObject(document.config.presets)
     && Object.hasOwn(document.config.presets, rawActive)
     && isObject(document.config.presets[rawActive]);

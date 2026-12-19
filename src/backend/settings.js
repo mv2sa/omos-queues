@@ -145,14 +145,14 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
 
   // Non-mutating read for automatic background probes (/status): never writes
   // settings.json and never freezes default-file discovery before the editor opens.
+  // Once initialized by get()/update(), stay aligned with the active cached target.
   function peek() {
     if (cached) {
-      const settings = cached.explicit ? { ...cached.settings } : defaultSettings(env);
       return {
-        settings,
+        settings: { ...cached.settings },
         generation: cached.generation,
         explicit: cached.explicit,
-        customModelContext: hasCustomModelContext(settings, env),
+        customModelContext: hasCustomModelContext(cached.settings, env),
       };
     }
     let record;

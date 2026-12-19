@@ -158,6 +158,13 @@ test('GET /status neither creates settings.json nor freezes default-file discove
     const settings = await call(context.baseUrl, 'GET', '/settings');
     assert.equal(settings.status, 200);
     assert.equal(settings.body.settings.configFile, jsonPath);
+
+    // Once initialized via /settings, creating a .jsonc file later must not make /status diverge from the editor's cached .json target.
+    const jsoncPath = path.join(root, 'xdg', 'opencode', 'oh-my-opencode-slim.jsonc');
+    writeFile(jsoncPath, '{ "presets": broken');
+    const aligned = await call(context.baseUrl, 'GET', '/status');
+    assert.equal(aligned.status, 200);
+    assert.equal(assertValidStatusView(aligned.body).summary, 'OMOS · Ready');
   } finally {
     await context.close();
   }
@@ -198,7 +205,7 @@ test('GET /status handles missing, invalid, missing active preset, and corrupt d
     assert.deepEqual(unsafeView.rows.find(row => row.id === 'presets').badge, { label: 'Active set', tone: 'info' });
     assert.equal(unsafePreset.text.includes('SECRET'), false);
 
-    // Active preset pointing to nonexistent preset reports Active missing
+    // Active preset pointing to nonexistent preset (including trailing-space mismatch) reports Active missing
     writeFile(configFile, JSON.stringify({
       preset: 'gone',
       presets: { real: { worker: { model: 'openai/gpt-5' } } },
@@ -206,6 +213,14 @@ test('GET /status handles missing, invalid, missing active preset, and corrupt d
     const absentPreset = await call(context.baseUrl, 'GET', '/status');
     const absentView = assertValidStatusView(absentPreset.body);
     assert.deepEqual(absentView.rows.find(row => row.id === 'presets').badge, { label: 'Active missing', tone: 'warning' });
+
+    writeFile(configFile, JSON.stringify({
+      preset: 'team ',
+      presets: { team: { worker: { model: 'openai/gpt-5' } } },
+    }));
+    const paddedPreset = await call(context.baseUrl, 'GET', '/status');
+    const paddedView = assertValidStatusView(paddedPreset.body);
+    assert.deepEqual(paddedView.rows.find(row => row.id === 'presets').badge, { label: 'Active missing', tone: 'warning' });
   } finally {
     await context.close();
   }
