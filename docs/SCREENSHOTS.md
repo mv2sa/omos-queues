@@ -2,13 +2,23 @@
 
 All screenshots and demos use dark mode and synthetic data in an isolated stock OpenChamber host. No real user settings or live configuration are shown.
 
-The stills show OMOS queues 0.3.1 in OpenChamber 2.7.3, captured in Firefox at 1280 × 800 on desktop and 390 × 844 on an emulated phone. The phone capture is not a physical-device test.
+The refreshed editor and Work Status stills show OMOS queues 0.3.5 in OpenChamber 2.11.0, captured at 1280 × 800 on desktop and 390 × 844 on an emulated phone. Earlier picker, phone review, and installation demos remain from OMOS queues 0.3.1 in OpenChamber 2.7.3. The phone captures are browser emulation, not a physical-device test.
 
 ## Queue editor on desktop
 
-Fallback models are listed in order, with a variant selector and reorder controls for each position.
+Fallback models are listed in order, with variant, reorder, JSON export/import, and guarded close controls.
 
-![Dark desktop queue editor showing model positions with variant and reorder controls.](screenshots/queue-editor-desktop.png)
+![Dark desktop queue editor showing model positions with variant, reorder, JSON, and close controls.](screenshots/queue-editor-desktop.png)
+
+## Work Status card on desktop
+
+The zero-iframe Work Status section reports configuration readiness, active preset and queue counts, and pending stored drafts.
+
+<img src="screenshots/work-status-desktop.png" alt="Dark Work Status OMOS queues section showing Ready config status, active preset count, and pending draft count." width="320">
+
+## Queue editor on an emulated phone
+
+<img src="screenshots/queue-editor-phone.png" alt="Dark queue editor on an emulated phone showing queue navigation, JSON, and model position cards." width="390">
 
 ## Model picker on desktop
 
