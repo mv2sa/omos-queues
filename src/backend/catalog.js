@@ -61,6 +61,7 @@ export function createCatalog({
   now = Date.now,
   execFileImpl = execFile,
   logger = () => {},
+  onUpdate = () => {},
   deadlineMs = CHILD_TIMEOUT_MS,
 } = {}) {
   const file = path.join(dataDir, 'models.json');
@@ -214,12 +215,14 @@ export function createCatalog({
       lastGood = result;
       failure = null;
       persist(result);
+      try { onUpdate(compute(record.scope), record.scope); } catch { /* notification is best-effort */ }
     }, error => {
       if (job === record) job = null;
-      if (record.cancelled || record.scope !== currentScope) return;
+      if (record.cancelled || stopped || record.scope !== currentScope) return;
       const message = sanitizedFailure(error, record.settings.opencodeBin);
       failure = { scope: record.scope, message };
       logger(`Model catalog job failed: ${message}`);
+      try { onUpdate(compute(record.scope), record.scope); } catch { /* notification is best-effort */ }
     }).finally(() => activeRecords.delete(record));
   }
 

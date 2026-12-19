@@ -9,14 +9,17 @@ export const DISPLAY_NAME = 'OMOS queues';
 export const PANEL_ICON = 'stack';
 export const API_VERSION = 1;
 export const ENGINE = '>=2.7.1';
-export const SDK_VERSION = '2.10.2';
+export const SDK_VERSION = '2.11.0';
 export const JSONC_PARSER_VERSION = '3.3.1';
 export const PAGE_ENTRY = 'page/index.html';
 export const PAGE_TITLE = 'OMOS queues';
 export const SERVICE_ENTRY = 'service/main.js';
 export const SERVICE_RUNTIME = 'host';
 export const SERVICE_PERMISSIONS = Object.freeze({ exec: ['opencode'] });
-export const CONTRIBUTION_KEYS = Object.freeze(['panel', 'page', 'service']);
+export const STATUS_SECTION_PATH = '/status';
+export const STATUS_SECTION_INTERVAL = 30000;
+export const STATUS_SECTION_TITLE = 'OMOS queues';
+export const CONTRIBUTION_KEYS = Object.freeze(['panel', 'page', 'service', 'statusSection']);
 export const BUILD_SCRIPTS = Object.freeze([
   'build', 'build:page', 'build:service', 'check', 'check:sdk', 'check:syntax', 'package', 'test',
 ]);
@@ -47,7 +50,7 @@ export function manifestProblems(document) {
   const contributes = manifest.contributes ?? {};
   const keys = Object.keys(contributes).sort();
   add(same(keys, [...CONTRIBUTION_KEYS].sort()),
-    `contributes must declare panel, page and service only (found: ${keys.join(', ') || 'none'}).`);
+    `contributes must declare panel, page, service and statusSection only (found: ${keys.join(', ') || 'none'}).`);
 
   const panel = contributes.panel ?? {};
   add(same(Object.keys(panel).sort(), ['icon', 'id', 'name']),
@@ -66,6 +69,12 @@ export function manifestProblems(document) {
   add(service.runtime === SERVICE_RUNTIME, 'contributes.service.runtime must be "host".');
   add(same(service.permissions, SERVICE_PERMISSIONS),
     'contributes.service.permissions must be exactly {"exec":["opencode"]}.');
+
+  const statusSection = contributes.statusSection;
+  add(same(statusSection, {
+    source: { path: STATUS_SECTION_PATH, interval: STATUS_SECTION_INTERVAL },
+    title: STATUS_SECTION_TITLE,
+  }), `contributes.statusSection must be {"source":{"path":"${STATUS_SECTION_PATH}","interval":${STATUS_SECTION_INTERVAL}},"title":"${STATUS_SECTION_TITLE}"}.`);
 
   const scripts = document.scripts ?? {};
   for (const name of BUILD_SCRIPTS) add(typeof scripts[name] === 'string' && scripts[name].length > 0,

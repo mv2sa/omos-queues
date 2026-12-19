@@ -21,6 +21,8 @@ import {
   reloadDisposition, closeDisposition, pageDirtyState, importPreviewDirtyReason, reopenDraftNotice, confirmPasteWithFeedback,
   completeDialogAction,
   jumpToQueue, actionPresentation, pickerViewport, pickerTabWrap,
+  canUseHostModelPicker, runHostModelPick, catalogPollDelayMs, shouldHandleCatalogEvent,
+  createCatalogRequestRunner,
 } from './controller.js';
 import {
   isBuildPrimaryPath, buildQueueExport, parseQueueImport, planQueueImport, applyQueueImport,
@@ -46,12 +48,15 @@ const slot = (parent, className = '') => { const node = el('div', className); pa
 const host = connectHost({ requestTimeoutMs: 20000 });
 let state = null;
 let settings = null;
-let catalog = { state: 'loading', flat: [], stale: false, error: null };
+let settingsGeneration = null;
+let customModelContext = null;
+let catalog = { state: 'loading', flat: [], stale: false, error: null, pushAvailable: false };
 let drafts = [];
 let draftId = createDraftId();
 let catalogTimer;
 let operation = '';
 let picker = null;
+let hostPickerBusy = false;
 let dialogCleanup = [];
 let dialogCancel = null;
 let dialogBack = null;
@@ -70,7 +75,9 @@ let documentViewport;
 let hostKeyboard = 0;
 let mobileFormFactor = false;
 let supportsPageDirtyGuard = false;
+let supportsModelPicker = false;
 let hostCanClose = true;
+const hasHostServiceEvents = typeof host.onServiceEvent === 'function';
 let lastPageDirty = { dirty: false, reason: undefined };
 let copyFeedback = null;
 let announcement;
@@ -92,6 +99,7 @@ const marketplace = createMarketplaceController({ request: api, getEditor: () =>
 const favorites = createFavoritesController({ storage: host.storage, onChange: () => renderFavoriteState() });
 const favoriteSource = createFavoriteSourceController({ request: api, onChange: () => favoritesPanel?.update() });
 const requests = createRequestFence();
+const catalogRunner = createCatalogRequestRunner({ targetFence: requests });
 const operations = createOperations(name => { operation = name; if (ui.layout) updateStatus(); });
 const draftController = createDraftController({ request: api, getState: () => state, getId: () => draftId, onStatus: draftNote });
 const dialogFocus = createDialogFocus(() => document.activeElement, target => {
@@ -661,6 +669,7 @@ function closePicker(restore = true) {
   if (!picker) return;
   const { returnTo: target, groupId, index, adding, kind, packageId } = picker;
   picker = null;
+  updateHostPickerControl();
   target?.setAttribute('aria-expanded', 'false');
   if (ui.picker.open) ui.picker.close();
   ui.picker.hidden = true;
@@ -692,6 +701,35 @@ function scheduleFullViewport() {
     viewportFrame = null;
     if (picker) sizeFullViewport(ui.picker, picker);
     if (ui.dialog.open && documentViewport) sizeFullViewport(ui.dialog, documentViewport);
+  });
+}
+function hostModelPickerAvailable() {
+  return canUseHostModelPicker({ supportsModelPicker, settings, customModelContext });
+}
+function updateHostPickerControl() {
+  if (!ui.hostPicker) return;
+  const available = hostModelPickerAvailable();
+  ui.hostPicker.slot.hidden = !available;
+  ui.hostPicker.handle.update({
+    disabled: !available || hostPickerBusy || editingLocked() || !picker,
+    loading: hostPickerBusy,
+  });
+}
+function currentPickerModelId() {
+  if (!picker || picker.adding || picker.kind) return '';
+  return state?.groups.find(group => group.id === picker.groupId)?.models[picker.index]?.id || '';
+}
+function pickWithHost() {
+  if (editingLocked() || !picker || hostPickerBusy || !hostModelPickerAvailable()) return;
+  const activePicker = picker;
+  ui.pickerError.hidden = true;
+  void runHostModelPick({
+    pickModel: request => host.pickModel(request),
+    currentId: currentPickerModelId(),
+    isCurrent: () => Boolean(picker && picker === activePicker && !editingLocked()),
+    apply: id => pickModel(id),
+    onError: text => pickerError(text),
+    onBusy: busy => { hostPickerBusy = busy; updateHostPickerControl(); },
   });
 }
 function pickerError(text) {
@@ -785,6 +823,7 @@ function renderPicker() {
   ui.modelResult.textContent = search.status;
   ui.useId.slot.hidden = !search.useEnteredId;
   ui.useId.handle.update({ disabled: !search.useEnteredId });
+  updateHostPickerControl();
 }
 function renderCatalog() {
   const available = `${catalog.flat.length} models`;
@@ -796,7 +835,10 @@ function renderCatalog() {
   ui.catalogText.title = catalog.error?.message || '';
   ui.catalogError.textContent = catalog.error?.message || '';
   ui.catalogError.hidden = !catalog.error;
-  ui.pickerCatalog.textContent = catalog.error?.message || (catalog.state === 'loading' || catalog.stale ? ui.catalogText.textContent : '');
+  const loadingHint = catalog.state === 'loading' && hostModelPickerAvailable()
+    ? `${ui.catalogText.textContent}. You can use OpenChamber picker now.`
+    : ui.catalogText.textContent;
+  ui.pickerCatalog.textContent = catalog.error?.message || (catalog.state === 'loading' || catalog.stale ? loadingHint : '');
   ui.pickerCatalog.setAttribute('role', catalog.error ? 'alert' : 'status');
   ui.pickerCatalog.dataset.tone = ui.catalogText.dataset.tone;
   ui.pickerCatalog.hidden = !ui.pickerCatalog.textContent;
@@ -866,11 +908,14 @@ function closeFavoriteImport(restore = true) {
 }
 async function loadCatalog(refresh = false, sequence = requests.token()) {
   clearTimeout(catalogTimer);
-  return requests.run(sequence, () => api(refresh ? '/models/refresh' : '/models', refresh ? {} : undefined), {
+  return catalogRunner.run(sequence, () => api(refresh ? '/models/refresh' : '/models', refresh ? {} : undefined), {
     success(result) {
       catalog = result;
       renderCatalog();
-      if (catalog.state === 'loading') catalogTimer = setTimeout(() => { void loadCatalog(false, sequence); }, 1400);
+      const delay = catalogPollDelayMs(catalog, { hostPushAvailable: hasHostServiceEvents });
+      if (delay !== null) {
+        catalogTimer = setTimeout(() => { void loadCatalog(false, sequence); }, delay);
+      }
     },
     failure(error) {
       catalog = { ...catalog, state: 'error', stale: Boolean(catalog.flat.length), error: { message: error.message } };
@@ -890,6 +935,7 @@ async function load() {
   if (state?.unknown || state?.pendingCommit) return;
   reopenDismissedFor = '';
   const sequence = requests.begin();
+  catalogRunner.invalidate();
   const task = operations.begin('load');
   ui.loadState.hidden = false;
   ui.loadText.textContent = 'Loading global queues';
@@ -899,10 +945,16 @@ async function load() {
   void requests.run(sequence, () => api('/settings'), {
     success(result) {
       settings = result.settings;
+      settingsGeneration = result.generation ?? settingsGeneration;
+      customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
       if (noticeSource === 'settings-error') message('');
       updateTarget();
+      updateHostPickerControl();
+      renderCatalog();
     },
     failure(error) {
+      customModelContext = null;
+      updateHostPickerControl();
       updateTarget();
       message(`Server settings could not be loaded. ${error.message}`, 'error', 'settings-error');
     },
@@ -913,6 +965,7 @@ async function load() {
     success(config) {
       const previous = state;
       state = createEditor(config);
+      settingsGeneration = config.target?.generation ?? settingsGeneration;
       if (previous) { selectQueue(state, previous.selectedId); state.filter = previous.filter; state.clipboard = previous.clipboard; }
       if (noticeSource === 'load-error') message('');
       updateTarget();
@@ -1795,6 +1848,9 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
     const result = await api('/settings');
     if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
     settings = result.settings;
+    settingsGeneration = result.generation ?? settingsGeneration;
+    customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
+    updateHostPickerControl();
   } catch (error) {
     if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
     dialogError(`Settings could not be read. ${error.message} Check every field before saving a replacement.`);
@@ -1843,12 +1899,15 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
     fields.forEach(field => field.update({ disabled: true }));
     try {
       await changeSettings({ drafts: draftController, operations, requests, values: submittedSettings, preserveDraft: unknown, expectedGeneration: saved?.generation,
-        invalidateCatalog() { clearTimeout(catalogTimer); if (state) state.preview = null; },
+        invalidateCatalog() { clearTimeout(catalogTimer); catalogRunner.invalidate(); if (state) state.preview = null; },
         stillCurrent: () => state === editor && (!state || (state.revision === saved.revision
           && state.baseHash === saved.baseHash && state.target.generation === saved.generation && !state.pendingCommit)),
         post: next => api('/settings', next),
         async apply(result, { preserved }) {
           settings = result.settings;
+          settingsGeneration = result.generation ?? null;
+          customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
+          updateHostPickerControl();
           if (!unknown) await draftController.remove(oldId);
           closePicker(false);
           state = null; draftId = createDraftId();
@@ -1856,7 +1915,7 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
           message(unknown
             ? `Server settings changed and old previews were revoked. The earlier save may have completed. ${preserved ? 'Any recovery draft is retained for inspection.' : 'The latest draft could not be stored. Earlier stored drafts are retained.'} Inspect the earlier file before relying on its contents.`
             : 'Server settings saved.', unknown ? 'warning' : 'success');
-          catalog = { state: 'loading', flat: [], stale: false, error: null }; renderCatalog();
+          catalog = { state: 'loading', flat: [], stale: false, error: null, pushAvailable: catalog.pushAvailable }; renderCatalog();
           // Start the replacement load before restoring page focus, so the
           // Settings trigger is enabled again when the native dialog closes.
           const loading = load();
@@ -1992,6 +2051,10 @@ function mount() {
   const modelMeta = slot(shell, 'model-result-summary'); ui.modelResult = el('span', 'muted'); modelMeta.append(ui.modelResult);
   ui.modelResult.setAttribute('role', 'status');
   const pickerActions = slot(modelMeta, 'inline-actions picker-actions');
+  ui.hostPicker = button(pickerActions, 'OpenChamber picker', () => { pickWithHost(); }, { variant: 'outline' });
+  ui.hostPicker.slot.classList.add('picker-host-picker');
+  ui.hostPicker.slot.hidden = !hostModelPickerAvailable();
+  ui.hostPicker.node.setAttribute('aria-label', 'Choose model with OpenChamber picker');
   button(pickerActions, 'Profile import', openFavorites, { variant: 'ghost' }).node.setAttribute('aria-label', 'Favorite settings and profile import');
   ui.useId = button(pickerActions, 'Use entered model ID', () => pickModel(picker?.query.trim()), { variant: 'outline' }); ui.useId.slot.hidden = true;
   ui.useId.slot.classList.add('picker-use-id');
@@ -2091,6 +2154,13 @@ function mount() {
     });
     for (const node of [header, phone, ui.footer]) sizes.observe(node);
   }
+  if (hasHostServiceEvents) {
+    host.onServiceEvent(event => {
+      if (!shouldHandleCatalogEvent(event, settingsGeneration)) return;
+      clearTimeout(catalogTimer);
+      void loadCatalog(false, requests.token());
+    });
+  }
   renderFavoriteState();
   void favorites.load();
   void favoriteSource.refresh();
@@ -2102,8 +2172,10 @@ host.onReady(createReadyReceiver(ready => {
   hostKeyboard = Number.isFinite(ready.device?.keyboard) ? ready.device.keyboard : 0;
   mobileFormFactor = ['phone', 'tablet'].includes(ready.device?.formFactor);
   supportsPageDirtyGuard = ready.features?.pageDirtyGuard === true;
+  supportsModelPicker = ready.features?.modelPicker === true;
   hostCanClose = !mobileFormFactor || supportsPageDirtyGuard;
-  if (ui.layout) updateStatus();
+  updateHostPickerControl();
+  if (ui.layout) { updateStatus(); renderCatalog(); }
   else syncPageDirty();
   scheduleFullViewport();
 }, mount));

@@ -7,7 +7,8 @@ import { parse as parseJsonc } from 'jsonc-parser';
 
 import {
   API_VERSION, CONTRIBUTION_KEYS, ENGINE, EXTENSION_ID, PACKAGE_NAME, PAGE_ENTRY,
-  PAGE_TITLE, SDK_VERSION, SERVICE_ENTRY, manifestProblems, readManifest,
+  PAGE_TITLE, SDK_VERSION, SERVICE_ENTRY, STATUS_SECTION_INTERVAL, STATUS_SECTION_PATH,
+  STATUS_SECTION_TITLE, manifestProblems, readManifest,
 } from '../../scripts/lib/manifest.mjs';
 import { PAYLOAD_FILES } from '../../scripts/lib/payload.mjs';
 import { REPO_ROOT, createFixture } from './helpers/fixture.mjs';
@@ -17,7 +18,7 @@ const readJson = async (relative) => JSON.parse(await fs.readFile(path.join(REPO
 test('package.json keeps the supported private identity and manifest', async () => {
   const document = await readJson('package.json');
   assert.equal(document.name, PACKAGE_NAME);
-  assert.equal(document.version, '0.3.4');
+  assert.equal(document.version, '0.3.5');
   assert.equal(document.private, true, 'the package must never be publishable');
   assert.equal(document.type, 'module');
 
@@ -27,7 +28,7 @@ test('package.json keeps the supported private identity and manifest', async () 
   assert.equal(manifest.engines.openchamber, '>=2.7.1');
 
   assert.deepEqual(Object.keys(manifest.contributes).sort(), [...CONTRIBUTION_KEYS].sort());
-  const { panel, page, service } = manifest.contributes;
+  const { panel, page, service, statusSection } = manifest.contributes;
   assert.deepEqual(panel, { id: EXTENSION_ID, name: PAGE_TITLE, icon: 'stack' });
   assert.equal('entry' in panel, false, 'panel is identity only; the page names its own entry');
   assert.deepEqual(page, { entry: PAGE_ENTRY, title: PAGE_TITLE, mobile: true });
@@ -36,7 +37,11 @@ test('package.json keeps the supported private identity and manifest', async () 
     runtime: 'host',
     permissions: { exec: ['opencode'] },
   });
-  assert.equal(CONTRIBUTION_KEYS.length, 3, 'no other contribution is allowed');
+  assert.deepEqual(statusSection, {
+    source: { path: STATUS_SECTION_PATH, interval: STATUS_SECTION_INTERVAL },
+    title: STATUS_SECTION_TITLE,
+  });
+  assert.equal(CONTRIBUTION_KEYS.length, 4, 'only panel, page, service and statusSection are allowed');
 });
 
 test('the manifest identity check refuses drift in every direction', async () => {
@@ -56,6 +61,10 @@ test('the manifest identity check refuses drift in every direction', async () =>
     ['page mobile', (copy) => { copy.openchamber.contributes.page.mobile = false; }],
     ['service runtime', (copy) => { copy.openchamber.contributes.service.runtime = 'cloud'; }],
     ['extra exec permission', (copy) => { copy.openchamber.contributes.service.permissions.exec.push('git'); }],
+    ['statusSection missing', (copy) => { delete copy.openchamber.contributes.statusSection; }],
+    ['statusSection path', (copy) => { copy.openchamber.contributes.statusSection.source.path = '/other'; }],
+    ['statusSection interval', (copy) => { copy.openchamber.contributes.statusSection.source.interval = 5000; }],
+    ['statusSection title', (copy) => { copy.openchamber.contributes.statusSection.title = 'Other'; }],
     ['extra dependency', (copy) => { copy.dependencies.zod = '4.6.7'; }],
     ['devDependency', (copy) => { copy.devDependencies = { typescript: '5.0.0' }; }],
     ['test script', (copy) => { copy.scripts.test = 'node --test "test/page/*.test.mjs"'; }],
@@ -114,8 +123,8 @@ test('dependencies and the lockfile are pinned to the approved versions', async 
   const lock = parseJsonc(lockText, errors, { allowTrailingComma: true });
   assert.deepEqual(errors, [], 'bun.lock must parse as JSONC');
   const workspace = lock.workspaces[''];
-  assert.deepEqual(workspace.dependencies, { '@openchamber/sdk': '2.10.2', 'jsonc-parser': '3.3.1' });
-  assert.match(lock.packages['@openchamber/sdk'][0], /^@openchamber\/sdk@2\.10\.2$/);
+  assert.deepEqual(workspace.dependencies, { '@openchamber/sdk': '2.11.0', 'jsonc-parser': '3.3.1' });
+  assert.match(lock.packages['@openchamber/sdk'][0], /^@openchamber\/sdk@2\.11\.0$/);
   assert.match(lock.packages['jsonc-parser'][0], /^jsonc-parser@3\.3\.1$/);
   assert.match(lock.packages['@openchamber/sdk'][3], /^sha512-/);
   assert.match(lock.packages['jsonc-parser'][3], /^sha512-/);
@@ -141,7 +150,7 @@ test('the payload whitelist is exact and contains no source or dependencies', ()
 
 test('third-party notices cover every bundled dependency', async () => {
   const notices = await fs.readFile(path.join(REPO_ROOT, 'THIRD_PARTY_NOTICES.md'), 'utf8');
-  for (const name of ['@openchamber/sdk 2.10.2', 'jsonc-parser 3.3.1', 'Permission is hereby granted']) {
+  for (const name of ['@openchamber/sdk 2.11.0', 'jsonc-parser 3.3.1', 'Permission is hereby granted']) {
     assert.ok(notices.includes(name), `THIRD_PARTY_NOTICES.md must mention ${name}`);
   }
 });
