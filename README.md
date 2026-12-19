@@ -4,7 +4,8 @@ An unofficial [OpenChamber](https://github.com/openchamber/openchamber) extensio
 
 Licensed under the [MIT License](LICENSE).
 
-- Pick a model from search, type a `provider/model` ID, or use a favorite. Set per-position variants and reorder positions manually.
+- Pick a model from search, OpenChamber's native model picker (when supported without custom OpenCode CLI overrides), a typed `provider/model` ID, or a favorite. Set per-position variants and reorder positions manually.
+- Check global configuration readiness, preset count, active preset status, and pending stored drafts directly from OpenChamber's Work Status panel without loading an extension frame.
 - Copy, paste or reset one queue without changing the saved file. Export editable queues as portable JSON (`omos-queues-export` v1) to copy and import onto another instance, or recover a stored draft as a copy.
 - Guard unsaved edits on exit with an in-page Close/Leave check (Keep draft or Discard), eager draft flushing, and a non-blocking reopen notice when a stored draft matches the loaded file.
 - Review the diff before saving. A confirmed save checks for concurrent changes and retains a backup next to the file.

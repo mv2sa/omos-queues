@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { favoritesStatus, mountFavoritesPanel } from '../../src/page/favorites-panel.js';
 import { createFavoriteSourceController } from '../../src/page/favorites.js';
 import { marketplaceSourceStatus } from '../../src/page/marketplace-panel.js';
@@ -177,4 +180,14 @@ test('reopen draft notice and portable import Build skip copy stay grounded and 
   assert.match(futureNotice.message, /inspect-only/);
   assert.doesNotMatch(futureNotice.message, /\bstale\b/i);
   assert.equal(BUILD_SKIP_REASON, 'OpenCode manages Build; adding an OMOS queue could register a different agent.');
+});
+
+test('page/styles.css adopts SDK computed contrast text tokens with theme fallbacks on tinted status and diff pills', async () => {
+  const stylesPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../page/styles.css');
+  const css = await fs.readFile(stylesPath, 'utf8');
+  for (const token of ['--primary-text', '--success-text', '--warning-text', '--error-text', '--info-text']) {
+    assert.ok(css.includes(`var(${token},`), `page/styles.css must use ${token} with fallback`);
+  }
+  // Ensure tinted status boxes, diff lines, dirty pills, and host picker pill do not fall back to bare --oc-*-text.
+  assert.doesNotMatch(css, /:\s*var\(--oc-(?:primary|success|warning|error|info)-text\)/);
 });

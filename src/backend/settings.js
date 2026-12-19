@@ -27,6 +27,15 @@ export function defaultSettings(env = process.env) {
   return { configFile, opencodeBin: 'opencode', modelCwd: home, opencodeConfigDir: '' };
 }
 
+export function hasCustomModelContext(settings, env = process.env) {
+  if (!settings || typeof settings !== 'object') return false;
+  const defaults = defaultSettings(env);
+  const normalizeDir = value => (typeof value === 'string' && value ? path.resolve(value) : '');
+  return settings.opencodeBin !== defaults.opencodeBin
+    || Boolean(settings.opencodeConfigDir)
+    || normalizeDir(settings.modelCwd) !== normalizeDir(defaults.modelCwd);
+}
+
 function requireString(value, field) {
   if (typeof value !== 'string') throw badRequest(`settings.${field} must be a string.`, 'INVALID_SETTINGS');
   if (value.length > MAX_PATH || /[\r\n\0]/.test(value)) {
@@ -91,6 +100,29 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
     writeJsonStore(file, record);
   }
 
+  function parseStored(record) {
+    // An existing record must have the exact persisted shape. A partial record
+    // ({}, {version:1}) is corrupt, never a silent fallback to defaults.
+    if (typeof record !== 'object' || Array.isArray(record)) throw corruptSettings();
+    const keys = Object.keys(record);
+    if (keys.some(key => !['version', 'generation', 'settings'].includes(key))) throw corruptSettings();
+    if (record.version !== 1) throw corruptSettings();
+    if (typeof record.generation !== 'string' || !record.generation.length || record.generation.length > 200) {
+      throw corruptSettings();
+    }
+    if (!Object.hasOwn(record, 'settings')) throw corruptSettings();
+    if (record.settings !== null) {
+      let settings;
+      try {
+        settings = validateSettings(record.settings);
+      } catch {
+        throw corruptSettings();
+      }
+      return { settings, explicit: true, generation: record.generation };
+    }
+    return { settings: defaultSettings(env), explicit: false, generation: record.generation };
+  }
+
   function load() {
     if (cached) return cached;
     let record;
@@ -99,49 +131,64 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
     } catch {
       throw corruptSettings();
     }
-    let settings;
-    let explicit = false;
-    let generation;
     if (record === null) {
       // A genuinely missing record starts from discovery.
-      settings = defaultSettings(env);
-      generation = randomUUID();
-    } else {
-      // An existing record must have the exact persisted shape. A partial record
-      // ({}, {version:1}) is corrupt, never a silent fallback to defaults.
-      if (typeof record !== 'object' || Array.isArray(record)) throw corruptSettings();
-      const keys = Object.keys(record);
-      if (keys.some(key => !['version', 'generation', 'settings'].includes(key))) throw corruptSettings();
-      if (record.version !== 1) throw corruptSettings();
-      if (typeof record.generation !== 'string' || !record.generation.length || record.generation.length > 200) {
-        throw corruptSettings();
-      }
-      if (!Object.hasOwn(record, 'settings')) throw corruptSettings();
-      generation = record.generation;
-      if (record.settings !== null) {
-        try {
-          settings = validateSettings(record.settings);
-        } catch {
-          throw corruptSettings();
-        }
-        explicit = true;
-      } else {
-        settings = defaultSettings(env);
-      }
-    }
-    cached = { settings, explicit, generation };
-    if (record === null) {
+      cached = { settings: defaultSettings(env), explicit: false, generation: randomUUID() };
       // Persist only the opaque generation, so discovery stays fresh on the next
       // start while the model cache keeps a stable scope. Failure is not fatal.
       try { persist(cached); } catch { /* settings stay usable in memory */ }
+    } else {
+      cached = parseStored(record);
     }
     return cached;
   }
 
+  // Non-mutating read for automatic background probes (/status): never writes
+  // settings.json and never freezes default-file discovery before the editor opens.
+  function peek() {
+    if (cached) {
+      const settings = cached.explicit ? { ...cached.settings } : defaultSettings(env);
+      return {
+        settings,
+        generation: cached.generation,
+        explicit: cached.explicit,
+        customModelContext: hasCustomModelContext(settings, env),
+      };
+    }
+    let record;
+    try {
+      record = readJsonStore(file, null);
+    } catch {
+      throw corruptSettings();
+    }
+    if (record === null) {
+      const settings = defaultSettings(env);
+      return {
+        settings,
+        generation: null,
+        explicit: false,
+        customModelContext: hasCustomModelContext(settings, env),
+      };
+    }
+    const parsed = parseStored(record);
+    return {
+      settings: { ...parsed.settings },
+      generation: parsed.generation,
+      explicit: parsed.explicit,
+      customModelContext: hasCustomModelContext(parsed.settings, env),
+    };
+  }
+
   return {
+    peek,
     get() {
       const state = load();
-      return { settings: { ...state.settings }, generation: state.generation, explicit: state.explicit };
+      return {
+        settings: { ...state.settings },
+        generation: state.generation,
+        explicit: state.explicit,
+        customModelContext: hasCustomModelContext(state.settings, env),
+      };
     },
     update(input) {
       const next = validateSettings(input);
@@ -157,7 +204,12 @@ export function createSettingsStore({ dataDir, env = process.env } = {}) {
         );
       }
       cached = state;
-      return { settings: { ...next }, generation, explicit: true };
+      return {
+        settings: { ...next },
+        generation,
+        explicit: true,
+        customModelContext: hasCustomModelContext(next, env),
+      };
     },
   };
 }

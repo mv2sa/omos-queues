@@ -1,3 +1,4 @@
+import { GUEST_MODEL_ID_MAX, GUEST_MODEL_PROVIDER_ID_MAX } from '@openchamber/sdk';
 import {
   clone, dirtyGroups, editLimit, isDirty, validModels, validModelId, replaceModels, makeDraft, validateChanges,
   confirmPaste, marketplaceSelectionCount,
@@ -361,4 +362,106 @@ export function pickerTabWrap(event, active, stops) {
   event.preventDefault();
   (event.shiftKey ? last : first).focus();
   return true;
+}
+
+export function canUseHostModelPicker({ supportsModelPicker = false, settings = null, customModelContext = null } = {}) {
+  if (supportsModelPicker !== true) return false;
+  if (customModelContext !== false) return false;
+  if (!settings || typeof settings !== 'object') return false;
+  if (settings.opencodeBin !== 'opencode') return false;
+  if (typeof settings.opencodeConfigDir === 'string' && settings.opencodeConfigDir.length > 0) return false;
+  return true;
+}
+
+export function toGuestModelRef(modelId) {
+  if (typeof modelId !== 'string' || !validModelId(modelId)) return undefined;
+  const slash = modelId.indexOf('/');
+  if (slash <= 0 || slash >= modelId.length - 1) return undefined;
+  const providerID = modelId.slice(0, slash);
+  const modelID = modelId.slice(slash + 1);
+  if (providerID.length > GUEST_MODEL_PROVIDER_ID_MAX || modelID.length > GUEST_MODEL_ID_MAX) return undefined;
+  return { providerID, modelID };
+}
+
+export function fromGuestModelRef(ref) {
+  if (!ref || typeof ref !== 'object') return null;
+  if (typeof ref.providerID !== 'string' || typeof ref.modelID !== 'string') return null;
+  if (!ref.providerID || !ref.modelID || ref.providerID.includes('/')) return null;
+  const combined = `${ref.providerID}/${ref.modelID}`;
+  return validModelId(combined) ? combined : null;
+}
+
+export async function runHostModelPick({ pickModel, currentId = '', isCurrent = () => true, apply, onError = () => {}, onBusy = () => {} }) {
+  const current = toGuestModelRef(currentId);
+  onBusy(true);
+  let request;
+  try {
+    // Invoke pickModel synchronously inside the user click handler before any await.
+    request = pickModel(current ? { current } : {});
+  } catch (error) {
+    onBusy(false);
+    if (isCurrent()) onError(error?.message || 'OpenChamber model picker is unavailable.');
+    return false;
+  }
+  try {
+    const selected = await request;
+    if (!isCurrent()) return false;
+    if (selected === null) return false;
+    const id = fromGuestModelRef(selected);
+    if (!id) {
+      onError('The selected model ID is not supported for OMOS queues.');
+      return false;
+    }
+    apply(id);
+    return true;
+  } catch (error) {
+    if (isCurrent()) onError(error?.message || 'OpenChamber model picker is unavailable.');
+    return false;
+  } finally {
+    onBusy(false);
+  }
+}
+
+export const CATALOG_FALLBACK_POLL_MS = 1400;
+export const CATALOG_PUSH_WATCHDOG_MS = 15000;
+
+export function shouldPollCatalog(catalog, { hostPushAvailable = false } = {}) {
+  if (catalog?.state !== 'loading') return false;
+  return !(hostPushAvailable && catalog.pushAvailable === true);
+}
+
+export function catalogPollDelayMs(catalog, { hostPushAvailable = false } = {}) {
+  if (catalog?.state !== 'loading') return null;
+  return shouldPollCatalog(catalog, { hostPushAvailable })
+    ? CATALOG_FALLBACK_POLL_MS
+    : CATALOG_PUSH_WATCHDOG_MS;
+}
+
+export function shouldHandleCatalogEvent(event, currentGeneration = null) {
+  if (!event || event.topic !== 'catalog-updated') return false;
+  const eventGeneration = event.data && typeof event.data === 'object' ? event.data.generation : undefined;
+  if (typeof eventGeneration === 'string' && eventGeneration && currentGeneration && eventGeneration !== currentGeneration) {
+    return false;
+  }
+  return true;
+}
+
+export function createCatalogRequestRunner({ targetFence, catalogFence = createRequestFence() }) {
+  return {
+    invalidate() { catalogFence.invalidate(); },
+    run(sequence, request, handlers = {}) {
+      const token = catalogFence.begin();
+      const stillCurrent = () => targetFence.current(sequence) && catalogFence.current(token);
+      return (async () => {
+        try {
+          const result = await request();
+          if (stillCurrent()) await handlers.success?.(result);
+        } catch (error) {
+          if (stillCurrent()) await handlers.failure?.(error);
+        } finally {
+          if (stillCurrent()) await handlers.finished?.();
+        }
+      })();
+    },
+  };
 }

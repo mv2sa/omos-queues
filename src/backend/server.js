@@ -3,6 +3,11 @@
 import http from 'node:http';
 import path from 'node:path';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import {
+  OPENCHAMBER_HOST_CALLBACK_URL_ENV,
+  SERVICE_STATUS_MESSAGE_MAX,
+  createServiceHost,
+} from '@openchamber/sdk';
 import { createSettingsStore } from './settings.js';
 import { ensurePrivateDir } from './store.js';
 import {
@@ -21,9 +26,10 @@ import { createFavoritesSourceStore } from './favorites-source.js';
 import { createMarketplaceSourceStore } from './marketplace-source.js';
 import { describeMarketplaceConfig } from './marketplace-config.js';
 import { describePrimarySlots } from './primary-slots.js';
+import { buildStatusView, needsConfigurationMessage, probeConfigForStatus } from './status-view.js';
 import { ServiceError, badRequest, notFound, toPublicError, unauthorized } from './errors.js';
 
-export const VERSION = '0.3.4';
+export const VERSION = '0.3.5';
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 8_000_000;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -141,6 +147,7 @@ export function createServiceServer({
   now = Date.now,
   commitHooks,
   execFileImpl,
+  serviceHost: providedServiceHost,
   createMarketplaceSourceStoreImpl = createMarketplaceSourceStore,
   describeMarketplaceConfigImpl = describeMarketplaceConfig,
   describePrimarySlotsImpl = describePrimarySlots,
@@ -154,11 +161,82 @@ export function createServiceServer({
   }
   ensurePrivateDir(dataDir);
   const token = typeof env.OPENCHAMBER_SERVICE_TOKEN === 'string' ? env.OPENCHAMBER_SERVICE_TOKEN : '';
+  const serviceHost = providedServiceHost !== undefined
+    ? providedServiceHost
+    : (env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] && token ? createServiceHost({ env }) : null);
+  let hostPushSupported = Boolean(serviceHost);
+  let closed = false;
+  let desiredNeedsConfiguration;
+  let hasDesiredNeedsConfiguration = false;
+  let acknowledgedNeedsConfiguration;
+  let needsConfigurationInFlight = false;
+
+  async function flushNeedsConfiguration() {
+    if (needsConfigurationInFlight) return;
+    needsConfigurationInFlight = true;
+    try {
+      while (!closed && hasDesiredNeedsConfiguration && desiredNeedsConfiguration !== acknowledgedNeedsConfiguration) {
+        const target = desiredNeedsConfiguration;
+        try {
+          await serviceHost.needsConfiguration(target);
+          acknowledgedNeedsConfiguration = target;
+        } catch {
+          // Leave acknowledgedNeedsConfiguration unchanged so a later check retries.
+          break;
+        }
+      }
+    } finally {
+      needsConfigurationInFlight = false;
+    }
+  }
+
+  function reportNeedsConfiguration(message) {
+    if (closed || !serviceHost || typeof serviceHost.needsConfiguration !== 'function') return;
+    const next = typeof message === 'string' && message.trim()
+      ? message.trim().slice(0, SERVICE_STATUS_MESSAGE_MAX)
+      : null;
+    desiredNeedsConfiguration = next;
+    hasDesiredNeedsConfiguration = true;
+    if (!needsConfigurationInFlight && desiredNeedsConfiguration !== acknowledgedNeedsConfiguration) {
+      void flushNeedsConfiguration();
+    }
+  }
+
+  function emitCatalogUpdated(snapshot, scope) {
+    if (closed || !serviceHost || typeof serviceHost.emit !== 'function') return;
+    let active;
+    try {
+      active = current();
+    } catch {
+      return;
+    }
+    if (active.scope !== scope) return;
+    const payload = {
+      state: snapshot.state,
+      count: Array.isArray(snapshot.flat) ? snapshot.flat.length : 0,
+      updatedAt: snapshot.updatedAt ?? null,
+      stale: Boolean(snapshot.stale),
+      generation: active.state.generation,
+      hasError: Boolean(snapshot.error),
+    };
+    void Promise.resolve()
+      .then(() => serviceHost.emit('catalog-updated', payload))
+      .then(() => {
+        hostPushSupported = true;
+      }, error => {
+        const status = error?.status;
+        if (status === 0 || status === 400 || status === 404 || status === 501 || error?.code === 'HOST_UNAVAILABLE') {
+          hostPushSupported = false;
+        }
+      });
+  }
 
   const settingsStore = createSettingsStore({ dataDir, env });
   const targetResolver = createTargetResolver();
   const previews = createPreviewCache({ now });
-  const catalog = createCatalog({ dataDir, env, now, execFileImpl, logger });
+  const catalog = createCatalog({
+    dataDir, env, now, execFileImpl, logger, onUpdate: emitCatalogUpdated,
+  });
   const drafts = createDraftStore({ dataDir, now });
   const favoritesSource = createFavoritesSourceStore({ dataDir, now });
   let marketplaceSource = null;
@@ -181,15 +259,44 @@ export function createServiceServer({
 
   // A regular config snapshot only reads config and the primary-slot projection.
   function configSnapshot() {
-    const { state } = current();
-    const target = targetResolver.resolve(state.settings, state.generation);
-    const document = readConfigDocument(target);
-    return {
-      target: targetView(target, state.generation),
-      baseHash: document.baseHash,
-      groups: document.groups,
-      primarySlots: describePrimarySlotsImpl({ config: document.config, groups: document.groups }),
-    };
+    try {
+      const { state } = current();
+      const target = targetResolver.resolve(state.settings, state.generation);
+      const document = readConfigDocument(target);
+      reportNeedsConfiguration(null);
+      return {
+        target: targetView(target, state.generation),
+        baseHash: document.baseHash,
+        groups: document.groups,
+        primarySlots: describePrimarySlotsImpl({ config: document.config, groups: document.groups }),
+      };
+    } catch (error) {
+      const hint = needsConfigurationMessage(error);
+      if (hint) reportNeedsConfiguration(hint);
+      throw error;
+    }
+  }
+
+  function readStatusView() {
+    let configResult = null;
+    let configError = null;
+    try {
+      const state = settingsStore.peek();
+      configResult = probeConfigForStatus(state.settings);
+      reportNeedsConfiguration(null);
+    } catch (error) {
+      configError = error;
+      const hint = needsConfigurationMessage(error);
+      if (hint) reportNeedsConfiguration(hint);
+    }
+    let draftsList = null;
+    let draftsError = null;
+    try {
+      draftsList = drafts.list().drafts;
+    } catch (error) {
+      draftsError = error;
+    }
+    return buildStatusView({ configResult, configError, draftsList, draftsError });
   }
 
   function marketplaceUnavailable() {
@@ -241,10 +348,36 @@ export function createServiceServer({
       return;
     }
 
+    if (routePath === '/status') {
+      if (method === 'GET') {
+        sendJson(response, 200, readStatusView());
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(request);
+        requireKeys(body, ['id', 'value']);
+        const actionId = requireString(body, 'id');
+        if (actionId !== 'refresh') {
+          sendJson(response, 400, {
+            message: 'Unknown status action.',
+            error: { code: 'INVALID_REQUEST', message: 'Unknown status action.' },
+          });
+          return;
+        }
+        sendJson(response, 200, readStatusView());
+        return;
+      }
+      throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET or POST.');
+    }
+
     if (routePath === '/settings') {
       if (method === 'GET') {
         const { state } = current();
-        sendJson(response, 200, { settings: state.settings, generation: state.generation });
+        sendJson(response, 200, {
+          settings: state.settings,
+          generation: state.generation,
+          customModelContext: state.customModelContext,
+        });
         return;
       }
       if (method === 'POST') {
@@ -255,7 +388,18 @@ export function createServiceServer({
         targetResolver.reset();
         previews.clear();
         catalog.setScope(scopeKey(saved.settings, saved.generation));
-        sendJson(response, 200, { settings: saved.settings, generation: saved.generation });
+        try {
+          probeConfigForStatus(saved.settings);
+          reportNeedsConfiguration(null);
+        } catch (error) {
+          const hint = needsConfigurationMessage(error);
+          if (hint) reportNeedsConfiguration(hint);
+        }
+        sendJson(response, 200, {
+          settings: saved.settings,
+          generation: saved.generation,
+          customModelContext: saved.customModelContext,
+        });
         return;
       }
       throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET or POST.');
@@ -468,21 +612,28 @@ export function createServiceServer({
         throw new ServiceError(409, 'TARGET_CHANGED',
           'The config target or settings changed. Reload before reconciling.');
       }
-      const target = targetResolver.resolve(state.settings, state.generation);
-      const document = readConfigDocument(target);
-      sendJson(response, 200, {
-        target: targetView(target, state.generation),
-        baseHash: document.baseHash,
-        groups: document.groups,
-        primarySlots: describePrimarySlotsImpl({ config: document.config, groups: document.groups }),
-      });
+      try {
+        const target = targetResolver.resolve(state.settings, state.generation);
+        const document = readConfigDocument(target);
+        reportNeedsConfiguration(null);
+        sendJson(response, 200, {
+          target: targetView(target, state.generation),
+          baseHash: document.baseHash,
+          groups: document.groups,
+          primarySlots: describePrimarySlotsImpl({ config: document.config, groups: document.groups }),
+        });
+      } catch (error) {
+        const hint = needsConfigurationMessage(error);
+        if (hint) reportNeedsConfiguration(hint);
+        throw error;
+      }
       return;
     }
 
     if (routePath === '/models') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
       const { state, scope } = current();
-      sendJson(response, 200, catalog.status(state.settings, scope));
+      sendJson(response, 200, { ...catalog.status(state.settings, scope), pushAvailable: hostPushSupported });
       return;
     }
 
@@ -491,7 +642,7 @@ export function createServiceServer({
       const body = await readJsonBody(request);
       requireKeys(body, []);
       const { state, scope } = current();
-      sendJson(response, 200, catalog.refresh(state.settings, scope));
+      sendJson(response, 200, { ...catalog.refresh(state.settings, scope), pushAvailable: hostPushSupported });
       return;
     }
 
@@ -564,6 +715,7 @@ export function createServiceServer({
     server,
     close() {
       if (closePromise) return closePromise;
+      closed = true;
 
       const start = operation => {
         try {

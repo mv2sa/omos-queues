@@ -311,7 +311,10 @@ export async function checkRuntimeImports(root) {
     // Module comments may name the files Bun bundled; only an actual specifier
     // would make the payload depend on node_modules, and the import below is the
     // final word.
-    if (/@openchamber\/sdk/.test(code)) problems.push(`${file} was not bundled: it still references @openchamber/sdk.`);
+    const withoutHeaderComments = code.replace(/^\/\/\s+node_modules\/@openchamber\/sdk\/[^\n]*$/gm, '');
+    if (/@openchamber\/sdk/.test(withoutHeaderComments)) {
+      problems.push(`${file} was not bundled: it still references @openchamber/sdk.`);
+    }
   }
   if (problems.length > 0) throw new Error(`Runtime imports:\n- ${problems.join('\n- ')}`);
 

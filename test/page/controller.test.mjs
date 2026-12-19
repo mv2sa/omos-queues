@@ -5,6 +5,9 @@ import {
   beginModelPick, applyModelPick, handlePickerKey, queueActions, createDialogFocus,
   reloadDisposition, closeDisposition, pageDirtyState, importPreviewDirtyReason, PAGE_DIRTY_REASON_MAX, reopenDraftNotice, confirmPasteWithFeedback,
   completeDialogAction,
+  canUseHostModelPicker, toGuestModelRef, fromGuestModelRef, runHostModelPick,
+  shouldPollCatalog, catalogPollDelayMs, shouldHandleCatalogEvent,
+  createCatalogRequestRunner, CATALOG_FALLBACK_POLL_MS, CATALOG_PUSH_WATCHDOG_MS,
 } from '../../src/page/controller.js';
 import {
   clone, pathKey, createEditor, replaceModels, snapshot, canDiscardSnapshot,
@@ -632,4 +635,180 @@ test('draft controller tracks isCurrentSynced accurately across schedule, persis
   assert.equal(drafts.isCurrentSynced(), true);
   assert.equal(await drafts.remove('frame-a'), true);
   assert.equal(drafts.isCurrentSynced(), false);
+});
+
+test('canUseHostModelPicker gates on features.modelPicker and absence of custom OpenCode CLI overrides', () => {
+  const defaultSettings = {
+    configFile: '/isolated/other-omos.jsonc',
+    opencodeBin: 'opencode',
+    modelCwd: '/isolated/home',
+    opencodeConfigDir: '',
+  };
+  assert.equal(canUseHostModelPicker({ supportsModelPicker: true, settings: defaultSettings, customModelContext: false }), true);
+  assert.equal(canUseHostModelPicker({ supportsModelPicker: false, settings: defaultSettings, customModelContext: false }), false);
+  assert.equal(canUseHostModelPicker({ supportsModelPicker: true, settings: null, customModelContext: false }), false);
+  assert.equal(canUseHostModelPicker({ supportsModelPicker: true, settings: defaultSettings, customModelContext: null }), false);
+  assert.equal(canUseHostModelPicker({ supportsModelPicker: true, settings: defaultSettings, customModelContext: true }), false);
+  assert.equal(canUseHostModelPicker({
+    supportsModelPicker: true,
+    settings: { ...defaultSettings, opencodeBin: '/custom/opencode' },
+    customModelContext: false,
+  }), false);
+  assert.equal(canUseHostModelPicker({
+    supportsModelPicker: true,
+    settings: { ...defaultSettings, opencodeConfigDir: '/custom/cfg' },
+    customModelContext: false,
+  }), false);
+});
+
+test('toGuestModelRef and fromGuestModelRef preserve nested model IDs and reject invalid or placeholder IDs', () => {
+  assert.deepEqual(toGuestModelRef('openai/gpt-5'), { providerID: 'openai', modelID: 'gpt-5' });
+  assert.deepEqual(toGuestModelRef('openrouter/anthropic/claude-sonnet-4'), {
+    providerID: 'openrouter',
+    modelID: 'anthropic/claude-sonnet-4',
+  });
+  assert.equal(toGuestModelRef(''), undefined);
+  assert.equal(toGuestModelRef('no-slash'), undefined);
+  assert.equal(toGuestModelRef('openai/${env:MODEL}'), undefined);
+  assert.equal(toGuestModelRef(`${'a'.repeat(129)}/model`), undefined);
+  assert.equal(toGuestModelRef(`openai/${'m'.repeat(257)}`), undefined);
+
+  assert.equal(fromGuestModelRef({ providerID: 'openai', modelID: 'gpt-5' }), 'openai/gpt-5');
+  assert.equal(fromGuestModelRef({ providerID: 'openrouter', modelID: 'anthropic/claude-sonnet-4' }), 'openrouter/anthropic/claude-sonnet-4');
+  assert.equal(fromGuestModelRef({ providerID: 'bad/provider', modelID: 'gpt-5' }), null);
+  assert.equal(fromGuestModelRef({ providerID: 'openai', modelID: '${env:MODEL}' }), null);
+  assert.equal(fromGuestModelRef({ providerID: '', modelID: 'gpt-5' }), null);
+  assert.equal(fromGuestModelRef(null), null);
+});
+
+test('runHostModelPick invokes pickModel synchronously, preserves variants through applyModelPick, and handles cancel/errors/stale state', async () => {
+  const editor = fixture();
+  replaceModels(editor, editor.groups[0].id, [{ id: 'openai/gpt-4', variant: 'high' }]);
+  const pending = beginModelPick(editor, editor.groups[0].id, 0, false);
+
+  const busyLog = [];
+  const errors = [];
+  let invokedSync = false;
+  let receivedRequest = null;
+  const pickDeferred = deferred();
+  const runPromise = runHostModelPick({
+    pickModel(request) {
+      invokedSync = true;
+      receivedRequest = request;
+      return pickDeferred.promise;
+    },
+    currentId: editor.groups[0].models[0].id,
+    isCurrent: () => true,
+    apply(id) {
+      assert.equal(applyModelPick(editor, pending, id), true);
+    },
+    onError: message => errors.push(message),
+    onBusy: busy => busyLog.push(busy),
+  });
+  assert.equal(invokedSync, true, 'pickModel must be called synchronously inside the click handler');
+  assert.deepEqual(receivedRequest, { current: { providerID: 'openai', modelID: 'gpt-4' } });
+  assert.deepEqual(busyLog, [true]);
+
+  pickDeferred.resolve({ providerID: 'anthropic', modelID: 'claude-sonnet-4' });
+  assert.equal(await runPromise, true);
+  assert.deepEqual(busyLog, [true, false]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(editor.groups[0].models, [{ id: 'anthropic/claude-sonnet-4', variant: 'high' }]);
+
+  // Cancel returns null: no error and no edit
+  const beforeCancel = clone(editor.groups[0].models);
+  assert.equal(await runHostModelPick({
+    pickModel: async () => null,
+    currentId: '',
+    apply() { assert.fail('must not apply on cancel'); },
+    onError: message => errors.push(message),
+  }), false);
+  assert.deepEqual(editor.groups[0].models, beforeCancel);
+  assert.deepEqual(errors, []);
+
+  // Placeholder ID from host is rejected cleanly
+  assert.equal(await runHostModelPick({
+    pickModel: async () => ({ providerID: 'openai', modelID: '${env:SECRET}' }),
+    apply() { assert.fail('must not apply invalid ID'); },
+    onError: message => errors.push(message),
+  }), false);
+  assert.match(errors.at(-1), /not supported/);
+
+  // Rejected host call reports error and clears busy
+  const busyErr = [];
+  assert.equal(await runHostModelPick({
+    pickModel: async () => { throw new Error('Picker already open.'); },
+    apply() { assert.fail('must not apply on rejection'); },
+    onError: message => errors.push(message),
+    onBusy: busy => busyErr.push(busy),
+  }), false);
+  assert.equal(errors.at(-1), 'Picker already open.');
+  assert.deepEqual(busyErr, [true, false]);
+
+  // Stale result when picker closed before resolution is ignored
+  let currentOpen = true;
+  const staleDeferred = deferred();
+  const staleRun = runHostModelPick({
+    pickModel: () => staleDeferred.promise,
+    isCurrent: () => currentOpen,
+    apply() { assert.fail('stale result must not apply'); },
+    onError: message => errors.push(message),
+  });
+  currentOpen = false;
+  staleDeferred.resolve({ providerID: 'openai', modelID: 'gpt-5' });
+  assert.equal(await staleRun, false);
+});
+
+test('catalogPollDelayMs uses fast fallback when push is unavailable, bounded watchdog when push is active, and fences reversed catalog responses', async () => {
+  assert.equal(shouldPollCatalog({ state: 'loading', pushAvailable: true }, { hostPushAvailable: true }), false);
+  assert.equal(shouldPollCatalog({ state: 'loading', pushAvailable: false }, { hostPushAvailable: true }), true);
+  assert.equal(shouldPollCatalog({ state: 'loading', pushAvailable: true }, { hostPushAvailable: false }), true);
+  assert.equal(shouldPollCatalog({ state: 'loading' }, { hostPushAvailable: true }), true);
+  assert.equal(shouldPollCatalog({ state: 'ready', pushAvailable: false }, { hostPushAvailable: false }), false);
+  assert.equal(shouldPollCatalog({ state: 'error', pushAvailable: false }, { hostPushAvailable: false }), false);
+
+  assert.equal(catalogPollDelayMs({ state: 'loading', pushAvailable: true }, { hostPushAvailable: true }), CATALOG_PUSH_WATCHDOG_MS);
+  assert.equal(catalogPollDelayMs({ state: 'loading', pushAvailable: false }, { hostPushAvailable: true }), CATALOG_FALLBACK_POLL_MS);
+  assert.equal(catalogPollDelayMs({ state: 'loading', pushAvailable: true }, { hostPushAvailable: false }), CATALOG_FALLBACK_POLL_MS);
+  assert.equal(catalogPollDelayMs({ state: 'ready', pushAvailable: true }, { hostPushAvailable: true }), null);
+  assert.equal(catalogPollDelayMs({ state: 'error', pushAvailable: true }, { hostPushAvailable: true }), null);
+
+  assert.equal(shouldHandleCatalogEvent({ topic: 'catalog-updated', data: { generation: 'g1' } }, 'g1'), true);
+  assert.equal(shouldHandleCatalogEvent({ topic: 'catalog-updated', data: { generation: 'g1' } }, null), true);
+  assert.equal(shouldHandleCatalogEvent({ topic: 'catalog-updated', data: { generation: 'g1' } }, 'g2'), false);
+  assert.equal(shouldHandleCatalogEvent({ topic: 'other-topic', data: { generation: 'g1' } }, 'g1'), false);
+  assert.equal(shouldHandleCatalogEvent(null, 'g1'), false);
+
+  // Reversed response ordering within the same target generation:
+  // initial slow loading response arrives AFTER a push-triggered ready response and must not overwrite it.
+  const targetFence = createRequestFence();
+  const runner = createCatalogRequestRunner({ targetFence });
+  const sequence = targetFence.begin();
+  const slowInitial = deferred();
+  const fastPushTriggered = deferred();
+  const observed = [];
+
+  const firstRun = runner.run(sequence, () => slowInitial.promise, {
+    success: value => observed.push(value),
+  });
+  const secondRun = runner.run(sequence, () => fastPushTriggered.promise, {
+    success: value => observed.push(value),
+  });
+
+  fastPushTriggered.resolve({ state: 'ready', flat: ['openai/gpt-5'] });
+  await secondRun;
+  slowInitial.resolve({ state: 'loading', flat: [] });
+  await firstRun;
+
+  assert.deepEqual(observed, [{ state: 'ready', flat: ['openai/gpt-5'] }]);
+
+  // Target invalidation also blocks in-flight catalog reads.
+  const staleRead = deferred();
+  const thirdRun = runner.run(sequence, () => staleRead.promise, {
+    success: value => observed.push(value),
+  });
+  targetFence.invalidate();
+  staleRead.resolve({ state: 'ready', flat: ['stale/model'] });
+  await thirdRun;
+  assert.equal(observed.length, 1);
 });
