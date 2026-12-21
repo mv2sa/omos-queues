@@ -780,7 +780,7 @@ function startDirectHostModelPick(pending, context, anchor, currentId) {
       showModelPicker(pending, context, anchor);
       pickerError(text);
     },
-    onBusy: busy => { hostPickerBusy = busy; updateHostPickerControl(); },
+    onBusy: busy => { hostPickerBusy = busy; updateHostPickerControl(); if (!busy) queueMicrotask(() => reconcilePendingHostSettings()); },
   });
 }
 function hostModelPickerAvailable() {
@@ -809,7 +809,7 @@ function pickWithHost() {
     isCurrent: () => Boolean(picker && picker === activePicker && !editingLocked()),
     apply: id => pickModel(id),
     onError: text => pickerError(text),
-    onBusy: busy => { hostPickerBusy = busy; updateHostPickerControl(); },
+    onBusy: busy => { hostPickerBusy = busy; updateHostPickerControl(); if (!busy) queueMicrotask(() => reconcilePendingHostSettings()); },
   });
 }
 function pickerError(text) {
@@ -1866,7 +1866,7 @@ function hostSettingsContext() {
     editor: state,
     operation,
     dialogOpen: Boolean(ui.dialog?.open),
-    pickerOpen: Boolean(picker),
+    pickerOpen: Boolean(picker) || hostPickerBusy,
   };
 }
 function handleHostSettingsDecision({ action, invalidateLoad }) {
@@ -1897,14 +1897,15 @@ function reconcilePendingHostSettings() {
 function applyHostSettings(raw) {
   const decision = hostSettingsCoordinator.receive(raw, hostSettingsContext());
   hostPreferPickerSetting = decision.parsed.preferHostPicker;
-  updateHostPickerControl();
   if (decision.action !== 'initial' && decision.action !== 'noop') {
-    // Immediately revoke active reviews and in-flight previews on core settings changes
-    // even while editor reload itself is deferred behind an open dialog.
+    // Immediately revoke active reviews, in-flight previews, and native-picker eligibility
+    // until effective settings are verified against the updated host configuration.
     previewFenceSeq += 1;
+    customModelContext = null;
     if (state) state.preview = null;
     activeReviewInvalidator?.();
   }
+  updateHostPickerControl();
   handleHostSettingsDecision(decision);
 }
 function openDrafts({ focusDraft, scrollTop = 0, returnFocus } = {}) {

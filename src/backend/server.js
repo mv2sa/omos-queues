@@ -237,6 +237,7 @@ export function createServiceServer({
 
   const settingsStore = createSettingsStore({ dataDir, env });
   const targetResolver = createTargetResolver();
+  const issuedTargetPaths = new Set();
   const previews = createPreviewCache({ now });
   const catalog = createCatalog({
     dataDir, env, now, execFileImpl, logger, onUpdate: emitCatalogUpdated,
@@ -388,6 +389,10 @@ export function createServiceServer({
       const { state } = await syncNativeSettings();
       const target = targetResolver.resolve(state.settings, state.generation);
       const document = readConfigDocument(target);
+      if (issuedTargetPaths.size >= 32 && !issuedTargetPaths.has(target.path)) {
+        issuedTargetPaths.delete(issuedTargetPaths.values().next().value);
+      }
+      issuedTargetPaths.add(target.path);
       reportNeedsConfiguration(null);
       return {
         target: targetView(target, state.generation),
@@ -413,6 +418,9 @@ export function createServiceServer({
       reportNeedsConfiguration(null);
     } catch (error) {
       configError = error;
+      if (error?.code === 'INVALID_NATIVE_SETTINGS' || error?.code === 'NATIVE_SETTINGS_UNAVAILABLE') {
+        previews.clear();
+      }
       const hint = needsConfigurationMessage(error);
       if (hint) reportNeedsConfiguration(hint);
     }
@@ -848,9 +856,22 @@ export function createServiceServer({
       }
       if (method === 'POST') {
         const body = await readJsonBody(request);
-        const { state } = await syncNativeSettings();
-        const target = targetResolver.resolve(state.settings, state.generation);
-        sendJson(response, 200, drafts.save(body, { targetPath: target.path }));
+        let targetPath;
+        try {
+          const { state } = await syncNativeSettings();
+          const activeTarget = targetResolver.resolve(state.settings, state.generation);
+          targetPath = (typeof body.targetPath === 'string' && body.targetPath !== activeTarget.path && issuedTargetPaths.has(body.targetPath))
+            ? body.targetPath
+            : activeTarget.path;
+        } catch (error) {
+          if ((error?.code === 'INVALID_NATIVE_SETTINGS' || error?.code === 'NATIVE_SETTINGS_UNAVAILABLE')
+            && typeof body.targetPath === 'string' && issuedTargetPaths.has(body.targetPath)) {
+            targetPath = body.targetPath;
+          } else {
+            throw error;
+          }
+        }
+        sendJson(response, 200, drafts.save(body, { targetPath }));
         return;
       }
       throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET or POST.');

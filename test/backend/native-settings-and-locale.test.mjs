@@ -317,6 +317,39 @@ test('unsupported readSettings falls back cleanly while transient failures fail 
     const lateUnsupportedCfg = await call(failingCtx.baseUrl, 'GET', '/config');
     assert.equal(lateUnsupportedCfg.status, 503);
     assert.equal(lateUnsupportedCfg.body.error.code, 'NATIVE_SETTINGS_UNAVAILABLE');
+
+    // A native-settings failure observed only via GET /status must also revoke active previews!
+    mode = 'ok';
+    const snap2 = await configSnapshot(failingCtx.baseUrl);
+    const plain2 = snap2.groups.find(group => group.name === 'plain');
+    const preview2 = await previewChange(failingCtx.baseUrl, {
+      path: plain2.path,
+      models: [{ id: 'openai/gpt-6', variant: '' }],
+    }, snap2);
+    assert.equal(preview2.status, 200);
+    mode = 'transient-fail';
+    assert.equal((await call(failingCtx.baseUrl, 'GET', '/status')).status, 200);
+    mode = 'ok';
+    const commitAfterStatusFail = await call(failingCtx.baseUrl, 'POST', '/commit', {
+      body: { previewToken: preview2.body.previewToken },
+    });
+    assert.equal(commitAfterStatusFail.status, 409);
+    assert.equal(commitAfterStatusFail.body.error.code, 'PREVIEW_INVALID');
+
+    // After native config-path switches from A to B, saving a recovery draft for previously issued target A still succeeds
+    // while stale-target commits remain rejected.
+    const otherFile = writeFile(path.join(root, 'other-recovery', 'omos.jsonc'), SAMPLE_CONFIG);
+    hostSettings = { 'config-path': otherFile };
+    const draftForOldTarget = await call(failingCtx.baseUrl, 'POST', '/drafts', {
+      body: {
+        targetPath: snap2.target.path,
+        baseHash: snap2.baseHash,
+        originals: [{ path: plain2.path, models: plain2.models }],
+        changes: [{ path: plain2.path, models: [{ id: 'openai/gpt-6', variant: '' }] }],
+      },
+    });
+    assert.equal(draftForOldTarget.status, 200);
+    assert.equal(draftForOldTarget.body.draft.targetPath, snap2.target.path);
   } finally {
     await failingCtx.close();
   }
