@@ -6,7 +6,7 @@ import path from 'node:path';
 export const PACKAGE_NAME = 'omos-queues-extension';
 export const EXTENSION_ID = 'omos-queues';
 export const DISPLAY_NAME = 'OMOS queues';
-export const PANEL_ICON = 'stack';
+export const PANEL_ICON = 'icon.svg';
 export const API_VERSION = 1;
 export const ENGINE = '>=2.7.1';
 export const SDK_VERSION = '2.11.1';

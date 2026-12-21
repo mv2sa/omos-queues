@@ -19,7 +19,7 @@ const readJson = async (relative) => JSON.parse(await fs.readFile(path.join(REPO
 test('package.json keeps the supported private identity and manifest', async () => {
   const document = await readJson('package.json');
   assert.equal(document.name, PACKAGE_NAME);
-  assert.equal(document.version, '0.3.6');
+  assert.equal(document.version, '0.3.7');
   assert.equal(document.private, true, 'the package must never be publishable');
   assert.equal(document.type, 'module');
 
@@ -30,7 +30,7 @@ test('package.json keeps the supported private identity and manifest', async () 
 
   assert.deepEqual(Object.keys(document.openchamber.contributes).sort(), [...CONTRIBUTION_KEYS].sort());
   const { panel, page, service, statusSection } = manifest.contributes;
-  assert.deepEqual(panel, { id: EXTENSION_ID, name: PAGE_TITLE, icon: 'stack' });
+  assert.deepEqual(panel, { id: EXTENSION_ID, name: PAGE_TITLE, icon: 'icon.svg' });
   assert.equal('entry' in panel, false, 'panel is identity only; the page names its own entry');
   assert.deepEqual(page, { entry: PAGE_ENTRY, title: PAGE_TITLE, mobile: true });
   assert.deepEqual(service, {
@@ -146,6 +146,7 @@ test('the payload whitelist is exact and contains no source or dependencies', ()
     'LICENSE',
     'README.md',
     'THIRD_PARTY_NOTICES.md',
+    'icon.svg',
     'package.json',
     'page/index.html',
     'page/main.js',

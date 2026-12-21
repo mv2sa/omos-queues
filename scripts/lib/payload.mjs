@@ -9,6 +9,7 @@ export const PAYLOAD_FILES = Object.freeze([
   'LICENSE',
   'README.md',
   'THIRD_PARTY_NOTICES.md',
+  'icon.svg',
   'package.json',
   'page/index.html',
   'page/main.js',
