@@ -1,6 +1,6 @@
 {
   "name": "omos-queues-extension",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -36,7 +36,45 @@
           "interval": 30000
         },
         "title": "OMOS queues"
-      }
+      },
+      "settings": [
+        {
+          "title": "OMOS configuration",
+          "fields": [
+            {
+              "id": "config-path",
+              "label": "OMOS configuration file",
+              "description": "Absolute server path to the global OMOS JSONC or JSON file. Leave blank to use the local service setting or default discovery.",
+              "type": "text"
+            },
+            {
+              "id": "opencode-binary",
+              "label": "OpenCode executable",
+              "description": "Executable name or absolute server path used for model enumeration. Leave blank for opencode.",
+              "type": "text"
+            },
+            {
+              "id": "server-cwd",
+              "label": "Model working directory",
+              "description": "Absolute server directory used when running opencode models. Leave blank for the server home directory.",
+              "type": "text"
+            },
+            {
+              "id": "opencode-config-dir",
+              "label": "OpenCode configuration directory",
+              "description": "Optional absolute server path for OPENCODE_CONFIG_DIR. Leave blank for the standard OpenCode context.",
+              "type": "text"
+            },
+            {
+              "id": "prefer-host-picker",
+              "label": "Prefer OpenChamber model picker",
+              "description": "Open OpenChamber's native model picker directly when choosing a model and no custom OpenCode CLI override is active.",
+              "type": "boolean",
+              "default": false
+            }
+          ]
+        }
+      ]
     }
   },
   "scripts": {
@@ -51,7 +89,7 @@
     "check": "bun run build && bun run check:syntax && bun run test && bun run check:sdk && bun run package"
   },
   "dependencies": {
-    "@openchamber/sdk": "2.11.0",
+    "@openchamber/sdk": "2.11.1",
     "jsonc-parser": "3.3.1"
   }
 }

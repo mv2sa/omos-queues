@@ -5,8 +5,12 @@ import path from 'node:path';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   OPENCHAMBER_HOST_CALLBACK_URL_ENV,
+  OPENCHAMBER_LOCALE_ENV,
+  OPENCHAMBER_LOCALE_HEADER,
   SERVICE_STATUS_MESSAGE_MAX,
+  ServiceHostError,
   createServiceHost,
+  isOpenChamberLocale,
 } from '@openchamber/sdk';
 import { createSettingsStore } from './settings.js';
 import { ensurePrivateDir } from './store.js';
@@ -29,7 +33,7 @@ import { describePrimarySlots } from './primary-slots.js';
 import { buildStatusView, needsConfigurationMessage, probeConfigForStatus } from './status-view.js';
 import { ServiceError, badRequest, notFound, toPublicError, unauthorized } from './errors.js';
 
-export const VERSION = '0.3.5';
+export const VERSION = '0.3.6';
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 8_000_000;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -233,6 +237,7 @@ export function createServiceServer({
 
   const settingsStore = createSettingsStore({ dataDir, env });
   const targetResolver = createTargetResolver();
+  const issuedTargetPaths = new Set();
   const previews = createPreviewCache({ now });
   const catalog = createCatalog({
     dataDir, env, now, execFileImpl, logger, onUpdate: emitCatalogUpdated,
@@ -257,12 +262,137 @@ export function createServiceServer({
     return { state, scope };
   }
 
-  // A regular config snapshot only reads config and the primary-slot projection.
-  function configSnapshot() {
+  let nativeSyncSeq = 0;
+  let appliedNativeSyncSeq = 0;
+  let nativeSettingsObserved = false;
+  let lastNativeSyncError = null;
+  let localSettingsSyncGate = null;
+
+  function isUnsupportedNativeSettingsError(error) {
+    const isNoHostEnv = (code, status, message) =>
+      code === 'HOST_UNAVAILABLE'
+      && status === 0
+      && typeof message === 'string'
+      && message.includes('not started by OpenChamber');
+    if (error instanceof ServiceHostError) {
+      return error.code === 'UNSUPPORTED'
+        || error.status === 501
+        || isNoHostEnv(error.code, error.status, error.message);
+    }
+    if (error && typeof error === 'object') {
+      if (error.code === 'UNSUPPORTED' || error.status === 501) return true;
+      if (isNoHostEnv(error.code, error.status, error.message)) return true;
+    }
+    return false;
+  }
+
+  function nativeSettingsUnavailableError() {
+    return new ServiceError(
+      503,
+      'NATIVE_SETTINGS_UNAVAILABLE',
+      'OpenChamber extension settings could not be verified. Retry once the host connection recovers.',
+    );
+  }
+
+  async function readNativeSettingsRaw() {
+    if (closed || !serviceHost || typeof serviceHost.readSettings !== 'function') {
+      return { status: 'unsupported', raw: null };
+    }
     try {
-      const { state } = current();
+      const raw = await serviceHost.readSettings();
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { status: 'error', error: nativeSettingsUnavailableError() };
+      }
+      nativeSettingsObserved = true;
+      return { status: 'ok', raw };
+    } catch (error) {
+      // Allow legacy fallback only BEFORE native settings support has ever been observed.
+      if (!nativeSettingsObserved && isUnsupportedNativeSettingsError(error)) {
+        return { status: 'unsupported', raw: null };
+      }
+      return { status: 'error', error: nativeSettingsUnavailableError() };
+    }
+  }
+
+  async function syncNativeSettings({ allowDuringLocalGate = false } = {}) {
+    if (!allowDuringLocalGate && localSettingsSyncGate) {
+      await localSettingsSyncGate;
+    }
+    const reqSeq = ++nativeSyncSeq;
+    const read = await readNativeSettingsRaw();
+    // If a local POST /settings update is re-syncing native overrides, wait for it to finish
+    // so obsolete callers never observe the temporary unmerged local fallback settings.
+    if (!allowDuringLocalGate && localSettingsSyncGate) {
+      await localSettingsSyncGate;
+    }
+    // Fence out-of-order/obsolete callback completions (including across local POST /settings updates).
+    if (reqSeq < appliedNativeSyncSeq) {
+      if (lastNativeSyncError) throw lastNativeSyncError;
+      return current();
+    }
+    if (read.status === 'unsupported') {
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = null;
+      return current();
+    }
+    if (read.status === 'error') {
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = read.error;
+      targetResolver.reset();
+      previews.clear();
+      const hint = needsConfigurationMessage(read.error);
+      if (hint) reportNeedsConfiguration(hint);
+      throw read.error;
+    }
+    try {
+      const synced = settingsStore.syncHostSettings(read.raw);
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = null;
+      const scope = scopeKey(synced.settings, synced.generation);
+      if (synced.changed) {
+        targetResolver.reset();
+        previews.clear();
+        catalog.setScope(scope);
+      }
+      return { state: synced, scope };
+    } catch (error) {
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = error;
+      targetResolver.reset();
+      previews.clear();
+      const hint = needsConfigurationMessage(error);
+      if (hint) reportNeedsConfiguration(hint);
+      throw error;
+    }
+  }
+
+  async function resolveRequestLocale(request, url) {
+    const queryLocale = url.searchParams.get('locale');
+    if (queryLocale && isOpenChamberLocale(queryLocale)) return queryLocale;
+    const headerValue = request.headers[OPENCHAMBER_LOCALE_HEADER];
+    const headerLocale = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+    if (headerLocale && isOpenChamberLocale(headerLocale)) return headerLocale;
+    if (!closed && serviceHost && typeof serviceHost.readLocale === 'function') {
+      try {
+        const hostLocale = await serviceHost.readLocale();
+        if (hostLocale && isOpenChamberLocale(hostLocale)) return hostLocale;
+      } catch { /* fall back to process env or en */ }
+    }
+    const envLocale = env[OPENCHAMBER_LOCALE_ENV];
+    if (envLocale && isOpenChamberLocale(envLocale)) return envLocale;
+    return 'en';
+  }
+
+  // A regular config snapshot only reads config and the primary-slot projection.
+  async function configSnapshot() {
+    try {
+      const { state } = await syncNativeSettings();
       const target = targetResolver.resolve(state.settings, state.generation);
       const document = readConfigDocument(target);
+      if (issuedTargetPaths.size >= 32 && !issuedTargetPaths.has(target.path)) {
+        issuedTargetPaths.delete(issuedTargetPaths.values().next().value);
+      }
+      issuedTargetPaths.add(target.path);
       reportNeedsConfiguration(null);
       return {
         target: targetView(target, state.generation),
@@ -277,15 +407,20 @@ export function createServiceServer({
     }
   }
 
-  function readStatusView() {
+  async function readStatusView(locale = 'en') {
     let configResult = null;
     let configError = null;
     try {
-      const state = settingsStore.peek();
+      const read = await readNativeSettingsRaw();
+      if (read.status === 'error') throw read.error;
+      const state = settingsStore.peek(read.status === 'ok' ? read.raw : null);
       configResult = probeConfigForStatus(state.settings);
       reportNeedsConfiguration(null);
     } catch (error) {
       configError = error;
+      if (error?.code === 'INVALID_NATIVE_SETTINGS' || error?.code === 'NATIVE_SETTINGS_UNAVAILABLE') {
+        previews.clear();
+      }
       const hint = needsConfigurationMessage(error);
       if (hint) reportNeedsConfiguration(hint);
     }
@@ -296,7 +431,14 @@ export function createServiceServer({
     } catch (error) {
       draftsError = error;
     }
-    return buildStatusView({ configResult, configError, draftsList, draftsError });
+    return buildStatusView({
+      configResult,
+      configError,
+      draftsList,
+      draftsError,
+      locale,
+      checkedAt: now(),
+    });
   }
 
   function marketplaceUnavailable() {
@@ -350,7 +492,8 @@ export function createServiceServer({
 
     if (routePath === '/status') {
       if (method === 'GET') {
-        sendJson(response, 200, readStatusView());
+        const locale = await resolveRequestLocale(request, url);
+        sendJson(response, 200, await readStatusView(locale));
         return;
       }
       if (method === 'POST') {
@@ -364,7 +507,8 @@ export function createServiceServer({
           });
           return;
         }
-        sendJson(response, 200, readStatusView());
+        const locale = await resolveRequestLocale(request, url);
+        sendJson(response, 200, await readStatusView(locale));
         return;
       }
       throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET or POST.');
@@ -372,33 +516,72 @@ export function createServiceServer({
 
     if (routePath === '/settings') {
       if (method === 'GET') {
-        const { state } = current();
+        let state;
+        let nativeSettingsError = null;
+        try {
+          ({ state } = await syncNativeSettings());
+        } catch (error) {
+          if (error?.code !== 'INVALID_NATIVE_SETTINGS' && error?.code !== 'NATIVE_SETTINGS_UNAVAILABLE') throw error;
+          ({ state } = current());
+          nativeSettingsError = error.message;
+        }
         sendJson(response, 200, {
           settings: state.settings,
+          localSettings: state.localSettings,
           generation: state.generation,
           customModelContext: state.customModelContext,
+          preferHostPicker: state.preferHostPicker,
+          hostManagedFields: state.hostManagedFields,
+          ...(nativeSettingsError ? { nativeSettingsError } : {}),
         });
         return;
       }
       if (method === 'POST') {
         const body = await readJsonBody(request);
-        const saved = settingsStore.update(body);
-        // A commit is synchronous, so settings cannot interleave with it. A new
-        // generation invalidates the pinned target, previews and catalog state.
-        targetResolver.reset();
-        previews.clear();
-        catalog.setScope(scopeKey(saved.settings, saved.generation));
+        let releaseGate;
+        const gate = new Promise(resolve => { releaseGate = resolve; });
+        const prevGate = localSettingsSyncGate;
+        localSettingsSyncGate = gate;
+        let active;
+        let nativeSettingsError = null;
         try {
-          probeConfigForStatus(saved.settings);
-          reportNeedsConfiguration(null);
-        } catch (error) {
-          const hint = needsConfigurationMessage(error);
-          if (hint) reportNeedsConfiguration(hint);
+          if (prevGate) await prevGate;
+          const saved = settingsStore.update(body);
+          appliedNativeSyncSeq = ++nativeSyncSeq;
+          lastNativeSyncError = null;
+          // A commit is synchronous, so settings cannot interleave with it. A new
+          // generation invalidates the pinned target, previews and catalog state.
+          targetResolver.reset();
+          previews.clear();
+          catalog.setScope(scopeKey(saved.settings, saved.generation));
+          active = saved;
+          try {
+            ({ state: active } = await syncNativeSettings({ allowDuringLocalGate: true }));
+          } catch (error) {
+            if (error?.code !== 'INVALID_NATIVE_SETTINGS' && error?.code !== 'NATIVE_SETTINGS_UNAVAILABLE') throw error;
+            nativeSettingsError = error.message;
+          }
+        } finally {
+          if (localSettingsSyncGate === gate) localSettingsSyncGate = null;
+          releaseGate();
+        }
+        if (!nativeSettingsError) {
+          try {
+            probeConfigForStatus(active.settings);
+            reportNeedsConfiguration(null);
+          } catch (error) {
+            const hint = needsConfigurationMessage(error);
+            if (hint) reportNeedsConfiguration(hint);
+          }
         }
         sendJson(response, 200, {
-          settings: saved.settings,
-          generation: saved.generation,
-          customModelContext: saved.customModelContext,
+          settings: active.settings,
+          localSettings: active.localSettings,
+          generation: active.generation,
+          customModelContext: active.customModelContext,
+          preferHostPicker: active.preferHostPicker,
+          hostManagedFields: active.hostManagedFields,
+          ...(nativeSettingsError ? { nativeSettingsError } : {}),
         });
         return;
       }
@@ -430,7 +613,7 @@ export function createServiceServer({
     if (routePath === '/marketplace/config') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
       requireNoQuery(url, 'The marketplace config endpoint');
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       const target = targetResolver.resolve(state.settings, state.generation);
       const document = readConfigDocument(target);
       const catalog = marketplaceStore().snapshot();
@@ -450,7 +633,7 @@ export function createServiceServer({
 
     if (routePath === '/config') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
-      sendJson(response, 200, configSnapshot());
+      sendJson(response, 200, await configSnapshot());
       return;
     }
 
@@ -458,7 +641,7 @@ export function createServiceServer({
       if (method !== 'POST') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use POST.');
       const body = await readJsonBody(request);
       requireKeys(body, ['baseHash', 'generation', 'changes', 'marketplace', 'primaryCreations']);
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       const generation = requireString(body, 'generation');
       if (generation !== state.generation) {
         throw new ServiceError(409, 'TARGET_CHANGED',
@@ -536,7 +719,7 @@ export function createServiceServer({
       const body = await readJsonBody(request);
       requireKeys(body, ['previewToken']);
       const tokenValue = requireString(body, 'previewToken');
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       const preview = previews.get(tokenValue);
       if (!preview) {
         throw new ServiceError(409, 'PREVIEW_INVALID',
@@ -607,7 +790,7 @@ export function createServiceServer({
       // a temporarily missing file must not leave the old token alive.
       if (typeof body.previewToken === 'string') previews.delete(body.previewToken);
       const generation = requireString(body, 'generation');
-      const { state } = current();
+      const { state } = await syncNativeSettings();
       if (generation !== state.generation) {
         throw new ServiceError(409, 'TARGET_CHANGED',
           'The config target or settings changed. Reload before reconciling.');
@@ -632,7 +815,7 @@ export function createServiceServer({
 
     if (routePath === '/models') {
       if (method !== 'GET') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET.');
-      const { state, scope } = current();
+      const { state, scope } = await syncNativeSettings();
       sendJson(response, 200, { ...catalog.status(state.settings, scope), pushAvailable: hostPushSupported });
       return;
     }
@@ -641,7 +824,7 @@ export function createServiceServer({
       if (method !== 'POST') throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use POST.');
       const body = await readJsonBody(request);
       requireKeys(body, []);
-      const { state, scope } = current();
+      const { state, scope } = await syncNativeSettings();
       sendJson(response, 200, { ...catalog.refresh(state.settings, scope), pushAvailable: hostPushSupported });
       return;
     }
@@ -673,9 +856,22 @@ export function createServiceServer({
       }
       if (method === 'POST') {
         const body = await readJsonBody(request);
-        const { state } = current();
-        const target = targetResolver.resolve(state.settings, state.generation);
-        sendJson(response, 200, drafts.save(body, { targetPath: target.path }));
+        let targetPath;
+        try {
+          const { state } = await syncNativeSettings();
+          const activeTarget = targetResolver.resolve(state.settings, state.generation);
+          targetPath = (typeof body.targetPath === 'string' && body.targetPath !== activeTarget.path && issuedTargetPaths.has(body.targetPath))
+            ? body.targetPath
+            : activeTarget.path;
+        } catch (error) {
+          if ((error?.code === 'INVALID_NATIVE_SETTINGS' || error?.code === 'NATIVE_SETTINGS_UNAVAILABLE')
+            && typeof body.targetPath === 'string' && issuedTargetPaths.has(body.targetPath)) {
+            targetPath = body.targetPath;
+          } else {
+            throw error;
+          }
+        }
+        sendJson(response, 200, drafts.save(body, { targetPath }));
         return;
       }
       throw new ServiceError(405, 'METHOD_NOT_ALLOWED', 'Use GET or POST.');

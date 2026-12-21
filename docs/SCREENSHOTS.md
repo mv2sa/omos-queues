@@ -2,7 +2,15 @@
 
 All screenshots and demos use dark mode and synthetic data in an isolated stock OpenChamber host. No real user settings or live configuration are shown.
 
-The refreshed editor and Work Status stills show OMOS queues 0.3.5 in OpenChamber 2.11.0, captured at 1280 × 800 on desktop and 390 × 844 on an emulated phone. Earlier picker, phone review, and installation demos remain from OMOS queues 0.3.1 in OpenChamber 2.7.3. The phone captures are browser emulation, not a physical-device test.
+The native extension settings stills show OMOS queues 0.3.6 in OpenChamber 2.11.1, and the refreshed editor and Work Status stills show OMOS queues 0.3.5 in OpenChamber 2.11.0, captured at 1280 × 800 on desktop and 390 × 844 on an emulated phone. Earlier picker, phone review, and installation demos remain from OMOS queues 0.3.1 in OpenChamber 2.7.3. The phone captures are browser emulation, not a physical-device test.
+
+## Native extension settings (OpenChamber 2.11.1+)
+
+Configure the OMOS file path, OpenCode executable, working directory, optional config directory, and native model picker preference directly from **Settings → Extensions → OMOS queues**.
+
+![Dark desktop OpenChamber Extensions settings showing OMOS queues native configuration fields and model picker toggle.](screenshots/native-settings-desktop.png)
+
+<img src="screenshots/native-settings-phone.png" alt="Dark OpenChamber Extensions settings on an emulated phone showing OMOS queues native configuration fields." width="390">
 
 ## Queue editor on desktop
 

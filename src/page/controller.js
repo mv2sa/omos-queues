@@ -1,4 +1,4 @@
-import { GUEST_MODEL_ID_MAX, GUEST_MODEL_PROVIDER_ID_MAX } from '@openchamber/sdk';
+import { GUEST_MODEL_ID_MAX, GUEST_MODEL_PROVIDER_ID_MAX, isOpenChamberLocale } from '@openchamber/sdk';
 import {
   clone, dirtyGroups, editLimit, isDirty, validModels, validModelId, replaceModels, makeDraft, validateChanges,
   confirmPaste, marketplaceSelectionCount,
@@ -464,4 +464,138 @@ export function createCatalogRequestRunner({ targetFence, catalogFence = createR
       })();
     },
   };
+}
+
+export function normalizeHostLocale(locale) {
+  if (typeof locale !== 'string') return undefined;
+  const trimmed = locale.trim();
+  if (!trimmed || !isOpenChamberLocale(trimmed)) return undefined;
+  try {
+    return Intl.getCanonicalLocales(trimmed)[0];
+  } catch {
+    return undefined;
+  }
+}
+
+export function formatLocaleTimestamp(value, locale) {
+  if (value === null || value === undefined) return '';
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const resolved = normalizeHostLocale(locale);
+  if (resolved) {
+    try {
+      return new Intl.DateTimeFormat(resolved, { dateStyle: 'short', timeStyle: 'short' }).format(date);
+    } catch { /* fall through to runtime locale */ }
+  }
+  return date.toLocaleString();
+}
+
+export function parsePageHostSettings(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const text = key => (typeof source[key] === 'string' ? source[key].trim() : '');
+  const configPath = text('config-path');
+  const opencodeBinary = text('opencode-binary');
+  const serverCwd = text('server-cwd');
+  const opencodeConfigDir = text('opencode-config-dir');
+  const preferHostPicker = source['prefer-host-picker'] === 'true';
+  return {
+    configPath,
+    opencodeBinary,
+    serverCwd,
+    opencodeConfigDir,
+    preferHostPicker,
+    coreKey: JSON.stringify([configPath, opencodeBinary, serverCwd, opencodeConfigDir]),
+  };
+}
+
+export function hostSettingsReloadDisposition({
+  editor,
+  operation = '',
+  dialogOpen = false,
+  pickerOpen = false,
+  previousKey = null,
+  nextKey = '',
+} = {}) {
+  if (previousKey === null) return 'initial';
+  if (previousKey === nextKey) return 'noop';
+  if (operation || dialogOpen || pickerOpen) return 'defer';
+  if (editor?.unknown || editor?.pendingCommit) return 'blocked-unknown';
+  if (editor && hasPendingEdits(editor)) return 'dirty-warning';
+  return 'reload';
+}
+
+export function createHostSettingsCoordinator() {
+  let appliedKey = null;
+  let pendingKey = null;
+
+  function evaluate({ editor = null, operation = '', dialogOpen = false, pickerOpen = false } = {}) {
+    if (pendingKey === null || pendingKey === appliedKey) {
+      pendingKey = null;
+      return { action: 'noop', invalidateLoad: false };
+    }
+    // If an earlier load is in flight and no modal/draft/unknown-outcome blocks switching,
+    // supersede the obsolete load immediately instead of settling on the stale target.
+    if (operation === 'load' && !dialogOpen && !pickerOpen) {
+      if (editor?.unknown || editor?.pendingCommit) {
+        appliedKey = pendingKey;
+        pendingKey = null;
+        return { action: 'blocked-unknown', invalidateLoad: false };
+      }
+      if (editor && hasPendingEdits(editor)) {
+        appliedKey = pendingKey;
+        pendingKey = null;
+        return { action: 'dirty-warning', invalidateLoad: false };
+      }
+      appliedKey = pendingKey;
+      pendingKey = null;
+      return { action: 'reload', invalidateLoad: true };
+    }
+    const disposition = hostSettingsReloadDisposition({
+      editor,
+      operation,
+      dialogOpen,
+      pickerOpen,
+      previousKey: appliedKey,
+      nextKey: pendingKey,
+    });
+    if (disposition === 'defer') {
+      return { action: 'defer', invalidateLoad: false };
+    }
+    appliedKey = pendingKey;
+    pendingKey = null;
+    return { action: disposition, invalidateLoad: false };
+  }
+
+  return {
+    receive(raw, context = {}) {
+      const parsed = parsePageHostSettings(raw);
+      if (appliedKey === null) {
+        appliedKey = parsed.coreKey;
+        pendingKey = null;
+        return { parsed, action: 'initial', invalidateLoad: false };
+      }
+      if (parsed.coreKey === appliedKey) {
+        pendingKey = null;
+        return { parsed, action: 'noop', invalidateLoad: false };
+      }
+      pendingKey = parsed.coreKey;
+      const decision = evaluate(context);
+      return { parsed, ...decision };
+    },
+    flush(context = {}) {
+      return evaluate(context);
+    },
+    hasPending() {
+      return pendingKey !== null && pendingKey !== appliedKey;
+    },
+  };
+}
+
+export function shouldDirectHostModelPick({
+  preferHostPicker = false,
+  supportsModelPicker = false,
+  settings = null,
+  customModelContext = null,
+} = {}) {
+  return preferHostPicker === true && canUseHostModelPicker({ supportsModelPicker, settings, customModelContext });
 }

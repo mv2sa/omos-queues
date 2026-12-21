@@ -89,7 +89,7 @@ async function serviceWithCatalog(name) {
     OPENCHAMBER_HOST_CALLBACK_URL: 'http://127.0.0.1:1/secret-callback',
   });
   const files = setup(env, root);
-  const context = await startService(env, { logger: () => {} });
+  const context = await startService(env, { logger: () => {}, serviceHost: null });
   const saved = await call(context.baseUrl, 'POST', '/settings', { body: files.config });
   assert.equal(saved.status, 200);
   return { root, env, files, ...context };
