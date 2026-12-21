@@ -508,13 +508,87 @@ export function parsePageHostSettings(raw) {
   };
 }
 
-export function hostSettingsReloadDisposition({ editor, operation = '', previousKey = null, nextKey = '' } = {}) {
+export function hostSettingsReloadDisposition({
+  editor,
+  operation = '',
+  dialogOpen = false,
+  pickerOpen = false,
+  previousKey = null,
+  nextKey = '',
+} = {}) {
   if (previousKey === null) return 'initial';
   if (previousKey === nextKey) return 'noop';
-  if (operation) return 'defer';
+  if (operation || dialogOpen || pickerOpen) return 'defer';
   if (editor?.unknown || editor?.pendingCommit) return 'blocked-unknown';
   if (editor && hasPendingEdits(editor)) return 'dirty-warning';
   return 'reload';
+}
+
+export function createHostSettingsCoordinator() {
+  let appliedKey = null;
+  let pendingKey = null;
+
+  function evaluate({ editor = null, operation = '', dialogOpen = false, pickerOpen = false } = {}) {
+    if (pendingKey === null || pendingKey === appliedKey) {
+      pendingKey = null;
+      return { action: 'noop', invalidateLoad: false };
+    }
+    // If an earlier load is in flight and no modal/draft/unknown-outcome blocks switching,
+    // supersede the obsolete load immediately instead of settling on the stale target.
+    if (operation === 'load' && !dialogOpen && !pickerOpen) {
+      if (editor?.unknown || editor?.pendingCommit) {
+        appliedKey = pendingKey;
+        pendingKey = null;
+        return { action: 'blocked-unknown', invalidateLoad: false };
+      }
+      if (editor && hasPendingEdits(editor)) {
+        appliedKey = pendingKey;
+        pendingKey = null;
+        return { action: 'dirty-warning', invalidateLoad: false };
+      }
+      appliedKey = pendingKey;
+      pendingKey = null;
+      return { action: 'reload', invalidateLoad: true };
+    }
+    const disposition = hostSettingsReloadDisposition({
+      editor,
+      operation,
+      dialogOpen,
+      pickerOpen,
+      previousKey: appliedKey,
+      nextKey: pendingKey,
+    });
+    if (disposition === 'defer') {
+      return { action: 'defer', invalidateLoad: false };
+    }
+    appliedKey = pendingKey;
+    pendingKey = null;
+    return { action: disposition, invalidateLoad: false };
+  }
+
+  return {
+    receive(raw, context = {}) {
+      const parsed = parsePageHostSettings(raw);
+      if (appliedKey === null) {
+        appliedKey = parsed.coreKey;
+        pendingKey = null;
+        return { parsed, action: 'initial', invalidateLoad: false };
+      }
+      if (parsed.coreKey === appliedKey) {
+        pendingKey = null;
+        return { parsed, action: 'noop', invalidateLoad: false };
+      }
+      pendingKey = parsed.coreKey;
+      const decision = evaluate(context);
+      return { parsed, ...decision };
+    },
+    flush(context = {}) {
+      return evaluate(context);
+    },
+    hasPending() {
+      return pendingKey !== null && pendingKey !== appliedKey;
+    },
+  };
 }
 
 export function shouldDirectHostModelPick({

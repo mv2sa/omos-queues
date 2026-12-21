@@ -491,7 +491,7 @@ test('catalog push degrades gracefully when host IPC env vars are absent or call
         body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
       });
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ result: { delivered: true, saved: true } }));
+      res.end(JSON.stringify({ result: { delivered: true, saved: true, settings: {}, locale: 'en-US' } }));
     });
   });
   await new Promise(resolve => callbackServer.listen(0, '127.0.0.1', resolve));

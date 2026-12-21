@@ -8,6 +8,7 @@ import {
   OPENCHAMBER_LOCALE_ENV,
   OPENCHAMBER_LOCALE_HEADER,
   SERVICE_STATUS_MESSAGE_MAX,
+  ServiceHostError,
   createServiceHost,
   isOpenChamberLocale,
 } from '@openchamber/sdk';
@@ -32,7 +33,7 @@ import { describePrimarySlots } from './primary-slots.js';
 import { buildStatusView, needsConfigurationMessage, probeConfigForStatus } from './status-view.js';
 import { ServiceError, badRequest, notFound, toPublicError, unauthorized } from './errors.js';
 
-export const VERSION = '0.3.5';
+export const VERSION = '0.3.6';
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_RESPONSE_BYTES = 8_000_000;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -260,21 +261,92 @@ export function createServiceServer({
     return { state, scope };
   }
 
+  let nativeSyncSeq = 0;
+  let appliedNativeSyncSeq = 0;
+  let nativeSettingsObserved = false;
+  let lastNativeSyncError = null;
+  let localSettingsSyncGate = null;
+
+  function isUnsupportedNativeSettingsError(error) {
+    const isNoHostEnv = (code, status, message) =>
+      code === 'HOST_UNAVAILABLE'
+      && status === 0
+      && typeof message === 'string'
+      && message.includes('not started by OpenChamber');
+    if (error instanceof ServiceHostError) {
+      return error.code === 'UNSUPPORTED'
+        || error.status === 501
+        || isNoHostEnv(error.code, error.status, error.message);
+    }
+    if (error && typeof error === 'object') {
+      if (error.code === 'UNSUPPORTED' || error.status === 501) return true;
+      if (isNoHostEnv(error.code, error.status, error.message)) return true;
+    }
+    return false;
+  }
+
+  function nativeSettingsUnavailableError() {
+    return new ServiceError(
+      503,
+      'NATIVE_SETTINGS_UNAVAILABLE',
+      'OpenChamber extension settings could not be verified. Retry once the host connection recovers.',
+    );
+  }
+
   async function readNativeSettingsRaw() {
-    if (closed || !serviceHost || typeof serviceHost.readSettings !== 'function') return null;
+    if (closed || !serviceHost || typeof serviceHost.readSettings !== 'function') {
+      return { status: 'unsupported', raw: null };
+    }
     try {
       const raw = await serviceHost.readSettings();
-      return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-    } catch {
-      return null;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { status: 'error', error: nativeSettingsUnavailableError() };
+      }
+      nativeSettingsObserved = true;
+      return { status: 'ok', raw };
+    } catch (error) {
+      // Allow legacy fallback only BEFORE native settings support has ever been observed.
+      if (!nativeSettingsObserved && isUnsupportedNativeSettingsError(error)) {
+        return { status: 'unsupported', raw: null };
+      }
+      return { status: 'error', error: nativeSettingsUnavailableError() };
     }
   }
 
-  async function syncNativeSettings() {
-    const raw = await readNativeSettingsRaw();
-    if (raw === null) return current();
+  async function syncNativeSettings({ allowDuringLocalGate = false } = {}) {
+    if (!allowDuringLocalGate && localSettingsSyncGate) {
+      await localSettingsSyncGate;
+    }
+    const reqSeq = ++nativeSyncSeq;
+    const read = await readNativeSettingsRaw();
+    // If a local POST /settings update is re-syncing native overrides, wait for it to finish
+    // so obsolete callers never observe the temporary unmerged local fallback settings.
+    if (!allowDuringLocalGate && localSettingsSyncGate) {
+      await localSettingsSyncGate;
+    }
+    // Fence out-of-order/obsolete callback completions (including across local POST /settings updates).
+    if (reqSeq < appliedNativeSyncSeq) {
+      if (lastNativeSyncError) throw lastNativeSyncError;
+      return current();
+    }
+    if (read.status === 'unsupported') {
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = null;
+      return current();
+    }
+    if (read.status === 'error') {
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = read.error;
+      targetResolver.reset();
+      previews.clear();
+      const hint = needsConfigurationMessage(read.error);
+      if (hint) reportNeedsConfiguration(hint);
+      throw read.error;
+    }
     try {
-      const synced = settingsStore.syncHostSettings(raw);
+      const synced = settingsStore.syncHostSettings(read.raw);
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = null;
       const scope = scopeKey(synced.settings, synced.generation);
       if (synced.changed) {
         targetResolver.reset();
@@ -283,6 +355,8 @@ export function createServiceServer({
       }
       return { state: synced, scope };
     } catch (error) {
+      appliedNativeSyncSeq = reqSeq;
+      lastNativeSyncError = error;
       targetResolver.reset();
       previews.clear();
       const hint = needsConfigurationMessage(error);
@@ -332,8 +406,9 @@ export function createServiceServer({
     let configResult = null;
     let configError = null;
     try {
-      const rawNative = await readNativeSettingsRaw();
-      const state = settingsStore.peek(rawNative);
+      const read = await readNativeSettingsRaw();
+      if (read.status === 'error') throw read.error;
+      const state = settingsStore.peek(read.status === 'ok' ? read.raw : null);
       configResult = probeConfigForStatus(state.settings);
       reportNeedsConfiguration(null);
     } catch (error) {
@@ -438,12 +513,13 @@ export function createServiceServer({
         try {
           ({ state } = await syncNativeSettings());
         } catch (error) {
-          if (error?.code !== 'INVALID_NATIVE_SETTINGS') throw error;
+          if (error?.code !== 'INVALID_NATIVE_SETTINGS' && error?.code !== 'NATIVE_SETTINGS_UNAVAILABLE') throw error;
           ({ state } = current());
           nativeSettingsError = error.message;
         }
         sendJson(response, 200, {
           settings: state.settings,
+          localSettings: state.localSettings,
           generation: state.generation,
           customModelContext: state.customModelContext,
           preferHostPicker: state.preferHostPicker,
@@ -454,19 +530,32 @@ export function createServiceServer({
       }
       if (method === 'POST') {
         const body = await readJsonBody(request);
-        const saved = settingsStore.update(body);
-        // A commit is synchronous, so settings cannot interleave with it. A new
-        // generation invalidates the pinned target, previews and catalog state.
-        targetResolver.reset();
-        previews.clear();
-        catalog.setScope(scopeKey(saved.settings, saved.generation));
-        let active = saved;
+        let releaseGate;
+        const gate = new Promise(resolve => { releaseGate = resolve; });
+        const prevGate = localSettingsSyncGate;
+        localSettingsSyncGate = gate;
+        let active;
         let nativeSettingsError = null;
         try {
-          ({ state: active } = await syncNativeSettings());
-        } catch (error) {
-          if (error?.code !== 'INVALID_NATIVE_SETTINGS') throw error;
-          nativeSettingsError = error.message;
+          if (prevGate) await prevGate;
+          const saved = settingsStore.update(body);
+          appliedNativeSyncSeq = ++nativeSyncSeq;
+          lastNativeSyncError = null;
+          // A commit is synchronous, so settings cannot interleave with it. A new
+          // generation invalidates the pinned target, previews and catalog state.
+          targetResolver.reset();
+          previews.clear();
+          catalog.setScope(scopeKey(saved.settings, saved.generation));
+          active = saved;
+          try {
+            ({ state: active } = await syncNativeSettings({ allowDuringLocalGate: true }));
+          } catch (error) {
+            if (error?.code !== 'INVALID_NATIVE_SETTINGS' && error?.code !== 'NATIVE_SETTINGS_UNAVAILABLE') throw error;
+            nativeSettingsError = error.message;
+          }
+        } finally {
+          if (localSettingsSyncGate === gate) localSettingsSyncGate = null;
+          releaseGate();
         }
         if (!nativeSettingsError) {
           try {
@@ -479,6 +568,7 @@ export function createServiceServer({
         }
         sendJson(response, 200, {
           settings: active.settings,
+          localSettings: active.localSettings,
           generation: active.generation,
           customModelContext: active.customModelContext,
           preferHostPicker: active.preferHostPicker,

@@ -2,7 +2,7 @@
 
 ## Host and project boundaries
 
-OMOS queues uses OpenChamber SDK 2.11.0 (host floor `>=2.7.1`) and API version 1. Its identity is `omos-queues`. A single extension page uses SDK primitives, a zero-iframe Work Status source (`contributes.statusSection.source` at `/status`) summarizes readiness and drafts without opening a frame, and a local Node service has the `opencode` execution capability. No host patches, external UI assets, or inference are required. The source manifest stays `private: true` to prevent npm publication. Build artifacts belong in ignored paths and are built locally, not uploaded by CI.
+OMOS queues uses OpenChamber SDK 2.11.1 (host floor `>=2.7.1`) and API version 1. Its identity is `omos-queues`. A single extension page uses SDK primitives, a zero-iframe Work Status source (`contributes.statusSection.source` at `/status`) summarizes readiness and drafts without opening a frame, and a local Node service has the `opencode` execution capability. No host patches, external UI assets, or inference are required. The source manifest stays `private: true` to prevent npm publication. Build artifacts belong in ignored paths and are built locally, not uploaded by CI.
 
 The service is not an operating-system sandbox. Its files live in `OPENCHAMBER_SERVICE_DATA_DIR`; they do not belong in the repository. Treat users with access to this extension's settings as trusted server operators.
 

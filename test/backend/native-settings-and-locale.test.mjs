@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { OPENCHAMBER_LOCALE_HEADER } from '@openchamber/sdk';
+import { OPENCHAMBER_LOCALE_HEADER, ServiceHostError } from '@openchamber/sdk';
 import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
 import { formatStatusTimestamp } from '../../src/backend/status-view.js';
 import {
@@ -231,26 +231,182 @@ test('GET /status peeks native settings without writing settings.json and format
   }
 });
 
-test('service remains fail-safe when serviceHost.readSettings() rejects', async () => {
+test('unsupported readSettings falls back cleanly while transient failures fail closed and revoke active previews', async () => {
   const root = makeRoot('native-settings-failsafe');
   const env = makeEnv(root);
   const configFile = standardConfig(root);
+
+  // 1. UNSUPPORTED (older host) falls back cleanly to local/discovered settings.
+  const unsupportedCtx = await startService(env, {
+    serviceHost: {
+      async emit() { return { delivered: true }; },
+      async needsConfiguration() { return { saved: true }; },
+      async readSettings() { throw new ServiceHostError('not supported', 'UNSUPPORTED', 501); },
+      async readLocale() { throw new ServiceHostError('not supported', 'UNSUPPORTED', 501); },
+    },
+  });
+  try {
+    const cfg = await configSnapshot(unsupportedCtx.baseUrl);
+    assert.equal(cfg.target.path, fs.realpathSync(configFile));
+    const statusRes = await call(unsupportedCtx.baseUrl, 'GET', '/status');
+    assert.equal(statusRes.status, 200);
+    assert.equal(guestStatusViewSchema.parse(statusRes.body).summary, 'OMOS · Ready');
+    const sRes = await call(unsupportedCtx.baseUrl, 'GET', '/settings');
+    assert.equal(sRes.body.settings.configFile, settingsFor(env).configFile);
+    assert.equal(sRes.body.localSettings.configFile, settingsFor(env).configFile);
+  } finally {
+    await unsupportedCtx.close();
+  }
+
+  // 2. Transient readSettings() failure fails closed for target-sensitive ops, revokes outstanding previews,
+  //    and cannot bypass invalid native settings, while keeping /health and /settings openable.
+  let mode = 'ok';
+  let hostSettings = { 'config-path': configFile };
+  const failingCtx = await startService(env, {
+    serviceHost: {
+      async emit() { return { delivered: true }; },
+      async needsConfiguration() { return { saved: true }; },
+      async readSettings() {
+        if (mode === 'transient-fail') {
+          throw new ServiceHostError('OpenChamber did not answer.', 'HOST_UNAVAILABLE', 503);
+        }
+        if (mode === 'late-unsupported') {
+          throw new ServiceHostError('not supported', 'UNSUPPORTED', 501);
+        }
+        return { ...hostSettings };
+      },
+    },
+  });
+  try {
+    const snap = await configSnapshot(failingCtx.baseUrl);
+    const plain = snap.groups.find(group => group.name === 'plain');
+    const preview = await previewChange(failingCtx.baseUrl, {
+      path: plain.path,
+      models: [{ id: 'openai/gpt-6', variant: '' }],
+    }, snap);
+    assert.equal(preview.status, 200);
+    const previewToken = preview.body.previewToken;
+
+    // Transient failure during /commit must fail closed (503) and revoke the preview token!
+    mode = 'transient-fail';
+    const failedCommit = await call(failingCtx.baseUrl, 'POST', '/commit', { body: { previewToken } });
+    assert.equal(failedCommit.status, 503);
+    assert.equal(failedCommit.body.error.code, 'NATIVE_SETTINGS_UNAVAILABLE');
+    assert.equal(fs.readFileSync(configFile, 'utf8'), SAMPLE_CONFIG);
+
+    // /config fails closed (503); /status reports Settings error; /health and /settings stay 200.
+    const failedCfg = await call(failingCtx.baseUrl, 'GET', '/config');
+    assert.equal(failedCfg.status, 503);
+    assert.equal(failedCfg.body.error.code, 'NATIVE_SETTINGS_UNAVAILABLE');
+    const failedStatus = await call(failingCtx.baseUrl, 'GET', '/status');
+    assert.equal(failedStatus.status, 200);
+    assert.equal(guestStatusViewSchema.parse(failedStatus.body).summary, 'OMOS · Settings error');
+    assert.equal((await call(failingCtx.baseUrl, 'GET', '/health')).status, 200);
+    const settingsRes = await call(failingCtx.baseUrl, 'GET', '/settings');
+    assert.equal(settingsRes.status, 200);
+    assert.match(settingsRes.body.nativeSettingsError, /could not be verified/i);
+
+    // Once host recovers, the previously revoked preview token remains rejected (409 PREVIEW_INVALID).
+    mode = 'ok';
+    const afterRecoveryCommit = await call(failingCtx.baseUrl, 'POST', '/commit', { body: { previewToken } });
+    assert.equal(afterRecoveryCommit.status, 409);
+    assert.equal(afterRecoveryCommit.body.error.code, 'PREVIEW_INVALID');
+
+    // Once native settings support has been established, even a subsequent 404/501 UNSUPPORTED fails closed.
+    mode = 'late-unsupported';
+    const lateUnsupportedCfg = await call(failingCtx.baseUrl, 'GET', '/config');
+    assert.equal(lateUnsupportedCfg.status, 503);
+    assert.equal(lateUnsupportedCfg.body.error.code, 'NATIVE_SETTINGS_UNAVAILABLE');
+  } finally {
+    await failingCtx.close();
+  }
+});
+
+test('fences reversed concurrent native readSettings callbacks and keeps localSettings separate from native overrides', async () => {
+  const root = makeRoot('native-settings-fence-and-local');
+  const env = makeEnv(root);
+  const localFile = standardConfig(root);
+  const nativeFileA = writeFile(path.join(root, 'native-a', 'omos.jsonc'), SAMPLE_CONFIG.replace('openai/gpt-5', 'openai/gpt-5-a'));
+  const nativeFileB = writeFile(path.join(root, 'native-b', 'omos.jsonc'), SAMPLE_CONFIG.replace('openai/gpt-5', 'openai/gpt-5-b'));
+
+  // Persist an explicit local setting pointing to localFile.
+  const queue = [];
+  let immediateSettings = { 'config-path': nativeFileA };
+  let useQueue = false;
 
   const context = await startService(env, {
     serviceHost: {
       async emit() { return { delivered: true }; },
       async needsConfiguration() { return { saved: true }; },
-      async readSettings() { throw new Error('HOST_UNAVAILABLE'); },
-      async readLocale() { throw new Error('HOST_UNAVAILABLE'); },
+      readSettings() {
+        if (!useQueue) return Promise.resolve({ ...immediateSettings });
+        return new Promise((resolve) => {
+          queue.push(resolve);
+        });
+      },
     },
   });
   try {
-    const cfg = await configSnapshot(context.baseUrl);
-    assert.equal(cfg.target.path, fs.realpathSync(configFile));
-    const statusRes = await call(context.baseUrl, 'GET', '/status');
-    assert.equal(statusRes.status, 200);
-    assert.equal(guestStatusViewSchema.parse(statusRes.body).summary, 'OMOS · Ready');
-    assert.equal((await call(context.baseUrl, 'GET', '/settings')).body.settings.configFile, settingsFor(env).configFile);
+    // 1. GET /settings exposes localSettings distinct from effective native-overridden settings.
+    const savedLocal = await call(context.baseUrl, 'POST', '/settings', {
+      body: {
+        configFile: localFile,
+        opencodeBin: 'opencode',
+        modelCwd: root,
+        opencodeConfigDir: '',
+      },
+    });
+    assert.equal(savedLocal.status, 200);
+    assert.equal(savedLocal.body.settings.configFile, nativeFileA);
+    assert.equal(savedLocal.body.localSettings.configFile, localFile);
+
+    // Editing an unrelated local field using localSettings preserves localFile when native override is cleared.
+    const updatedLocal = await call(context.baseUrl, 'POST', '/settings', {
+      body: { ...savedLocal.body.localSettings, opencodeBin: 'opencode' },
+    });
+    assert.equal(updatedLocal.body.localSettings.configFile, localFile);
+    immediateSettings = { 'config-path': '' };
+    const afterClear = await call(context.baseUrl, 'GET', '/settings');
+    assert.equal(afterClear.body.settings.configFile, localFile);
+    assert.equal(afterClear.body.localSettings.configFile, localFile);
+
+    // 2. Reversed concurrent readSettings callbacks: older response (nativeFileA) arriving AFTER
+    //    newer response (nativeFileB) must not revert target B, rotate B's generation, or clear B's previews!
+    useQueue = true;
+    const req1 = call(context.baseUrl, 'GET', '/config');
+    while (queue.length < 1) await new Promise(r => setTimeout(r, 5));
+    const req2 = call(context.baseUrl, 'GET', '/config');
+    while (queue.length < 2) await new Promise(r => setTimeout(r, 5));
+
+    // Resolve request 2 FIRST with nativeFileB.
+    queue[1]({ 'config-path': nativeFileB });
+    const res2 = await req2;
+    assert.equal(res2.status, 200);
+    assert.equal(res2.body.target.path, fs.realpathSync(nativeFileB));
+    const genB = res2.body.target.generation;
+
+    // Create a preview on B while req1 is still pending.
+    useQueue = false;
+    immediateSettings = { 'config-path': nativeFileB };
+    const plainB = res2.body.groups.find(group => group.name === 'plain');
+    const previewB = await previewChange(context.baseUrl, {
+      path: plainB.path,
+      models: [{ id: 'openai/gpt-6', variant: '' }],
+    }, res2.body);
+    assert.equal(previewB.status, 200);
+
+    // Now resolve the delayed older req1 with stale nativeFileA.
+    queue[0]({ 'config-path': nativeFileA });
+    const res1 = await req1;
+    assert.equal(res1.status, 200);
+    // Active target must remain nativeFileB with generation genB, and previewB must still be valid!
+    const afterStale = await call(context.baseUrl, 'GET', '/settings');
+    assert.equal(afterStale.body.settings.configFile, nativeFileB);
+    assert.equal(afterStale.body.generation, genB);
+    const commitB = await call(context.baseUrl, 'POST', '/commit', {
+      body: { previewToken: previewB.body.previewToken },
+    });
+    assert.equal(commitB.status, 200);
   } finally {
     await context.close();
   }

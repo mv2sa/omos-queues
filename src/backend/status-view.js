@@ -20,6 +20,7 @@ const NEEDS_CONFIG_MESSAGES = Object.freeze({
   CONFIG_TOO_LARGE: 'OMOS configuration file exceeds the 2 MiB editing limit.',
   SETTINGS_CORRUPT: 'Saved OMOS queues settings could not be read. Fix or remove settings.json in the extension data folder.',
   INVALID_NATIVE_SETTINGS: 'OMOS queues Extension Settings contain an invalid path or executable. Check Settings -> Extensions -> OMOS queues.',
+  NATIVE_SETTINGS_UNAVAILABLE: 'OpenChamber extension settings could not be verified. Retry once the host connection recovers.',
 });
 
 const STATUS_ERROR_LABELS = Object.freeze({
@@ -37,6 +38,8 @@ const STATUS_ERROR_LABELS = Object.freeze({
     hint: 'Saved extension settings are unreadable. Fix or remove settings.json in the service data folder.' },
   INVALID_NATIVE_SETTINGS: { value: 'Invalid settings', dot: 'error', tone: 'error', summary: 'OMOS · Settings error',
     hint: 'Check paths and executable in OpenChamber Extension Settings for OMOS queues.' },
+  NATIVE_SETTINGS_UNAVAILABLE: { value: 'Settings unavailable', dot: 'error', tone: 'error', summary: 'OMOS · Settings error',
+    hint: 'OpenChamber extension settings could not be verified. Retry once the host connection recovers.' },
 });
 
 export function needsConfigurationMessage(error) {

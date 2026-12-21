@@ -1,6 +1,6 @@
 {
   "name": "omos-queues-extension",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -89,7 +89,7 @@
     "check": "bun run build && bun run check:syntax && bun run test && bun run check:sdk && bun run package"
   },
   "dependencies": {
-    "@openchamber/sdk": "2.11.0",
+    "@openchamber/sdk": "2.11.1",
     "jsonc-parser": "3.3.1"
   }
 }

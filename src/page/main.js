@@ -24,7 +24,7 @@ import {
   canUseHostModelPicker, runHostModelPick, catalogPollDelayMs, shouldHandleCatalogEvent,
   createCatalogRequestRunner,
   normalizeHostLocale, formatLocaleTimestamp, parsePageHostSettings,
-  hostSettingsReloadDisposition, shouldDirectHostModelPick,
+  createHostSettingsCoordinator, shouldDirectHostModelPick,
 } from './controller.js';
 import {
   isBuildPrimaryPath, buildQueueExport, parseQueueImport, planQueueImport, applyQueueImport,
@@ -50,12 +50,16 @@ const slot = (parent, className = '') => { const node = el('div', className); pa
 const host = connectHost({ requestTimeoutMs: 20000 });
 let state = null;
 let settings = null;
+let localSettings = null;
 let settingsGeneration = null;
 let customModelContext = null;
 let hostManagedFields = [];
 let hostPreferPickerSetting = null;
 let serverPreferPickerSetting = false;
-let lastHostSettingsCoreKey = null;
+const hostSettingsCoordinator = createHostSettingsCoordinator();
+let activeLoadTask = null;
+let previewFenceSeq = 0;
+let activeReviewInvalidator = null;
 let hostLocale;
 let catalog = { state: 'loading', flat: [], stale: false, error: null, pushAvailable: false };
 let drafts = [];
@@ -107,7 +111,11 @@ const favorites = createFavoritesController({ storage: host.storage, onChange: (
 const favoriteSource = createFavoriteSourceController({ request: api, onChange: () => favoritesPanel?.update() });
 const requests = createRequestFence();
 const catalogRunner = createCatalogRequestRunner({ targetFence: requests });
-const operations = createOperations(name => { operation = name; if (ui.layout) updateStatus(); });
+const operations = createOperations(name => {
+  operation = name;
+  if (ui.layout) updateStatus();
+  if (!name) queueMicrotask(() => reconcilePendingHostSettings());
+});
 const draftController = createDraftController({ request: api, getState: () => state, getId: () => draftId, onStatus: draftNote });
 const dialogFocus = createDialogFocus(() => document.activeElement, target => {
   if (target?.isConnected && !target.disabled) target.focus({ preventScroll: true });
@@ -698,6 +706,7 @@ function closePicker(restore = true) {
   target?.setAttribute('aria-expanded', 'false');
   if (ui.picker.open) ui.picker.close();
   ui.picker.hidden = true;
+  queueMicrotask(() => reconcilePendingHostSettings());
   if (!restore) return;
   if ((!target?.isConnected || target.disabled) && kind === 'marketplace') {
     marketplacePanel?.focusPackage(packageId);
@@ -993,6 +1002,7 @@ async function load() {
   const sequence = requests.begin();
   catalogRunner.invalidate();
   const task = operations.begin('load');
+  activeLoadTask = task;
   ui.loadState.hidden = false;
   ui.loadText.textContent = 'Loading global queues';
   ui.retry.slot.hidden = true;
@@ -1001,12 +1011,13 @@ async function load() {
   void requests.run(sequence, () => api('/settings'), {
     success(result) {
       settings = result.settings;
+      localSettings = result.localSettings ?? result.settings;
       settingsGeneration = result.generation ?? settingsGeneration;
       customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
       hostManagedFields = Array.isArray(result.hostManagedFields) ? result.hostManagedFields : [];
       if (typeof result.preferHostPicker === 'boolean') serverPreferPickerSetting = result.preferHostPicker;
       if (result.nativeSettingsError) message(result.nativeSettingsError, 'error', 'settings-error');
-      else if (noticeSource === 'settings-error' || noticeSource === 'host-settings-change') message('');
+      else if (noticeSource === 'settings-error' || (noticeSource === 'host-settings-change' && !hostSettingsCoordinator.hasPending())) message('');
       updateTarget();
       updateHostPickerControl();
       renderCatalog();
@@ -1046,7 +1057,11 @@ async function load() {
         message(`The file could not be read. ${error.message} Existing drafts are retained. Resolve the error or discard and reload.`, 'error', 'load-error');
       }
     },
-    finished() { operations.finish(task); updateStatus(); },
+    finished() {
+      if (activeLoadTask === task) activeLoadTask = null;
+      operations.finish(task);
+      updateStatus();
+    },
   });
 }
 function openDialog(title, body, { documentMode = false } = {}) {
@@ -1099,6 +1114,7 @@ function closeDialog(restore = true, acknowledged = false) {
   dialogEpoch += 1;
   dialogBusy = false;
   dialogCancel?.(); dialogCancel = null;
+  activeReviewInvalidator = null;
   dialogBack = null;
   dialogDirtyReason = () => '';
   dialogCleanup.forEach(handle => handle.dispose()); dialogCleanup = [];
@@ -1107,6 +1123,7 @@ function closeDialog(restore = true, acknowledged = false) {
   documentViewport = undefined;
   syncPageDirty();
   if (restore) dialogFocus.restore();
+  queueMicrotask(() => reconcilePendingHostSettings());
 }
 function dialogError(error) { ui.dialogError.textContent = error.message || error; ui.dialogError.hidden = false; }
 function confirmAction(title, body, label, action, { reopensDialog = false } = {}) {
@@ -1168,10 +1185,16 @@ function pasteQueue(groupId = state?.selectedId) {
   const count = pending.models.length;
   const destination = queueName(group.id, group.label);
   const source = queueName(state.clipboard.source, pending.label);
+  const editor = state;
+  const generation = state.target.generation;
   openDialog(`Replace ${destination}’s draft with ${count} ${count === 1 ? 'position' : 'positions'} from ${source}?`);
-  dialogCancel = () => cancelPaste(state);
+  dialogCancel = () => { if (state === editor) cancelPaste(editor); };
   dialogButton('Cancel', () => closeDialog());
   dialogButton('Replace draft positions', () => {
+    if (state !== editor || state.target.generation !== generation || editingLocked() || operation) {
+      dialogError('The active OMOS target changed while this confirmation was open. Close and retry on the current file.');
+      return;
+    }
     if (!confirmPasteWithFeedback(state, dialogError)) return;
     dialogCancel = null;
     closeDialog(false); edited({ rebuild: true, groupId: group.id });
@@ -1183,6 +1206,8 @@ function openCustomVariant(index, groupId = state?.selectedId) {
   if (editingLocked()) return;
   const group = state?.groups.find(group => group.id === groupId);
   if (!group || !group.models[index]) return;
+  const editor = state;
+  const generation = state.target.generation;
   openDialog('Custom variant', 'Enter a variant supported by this model. An empty value inherits the queue default.');
   const initialVariant = group.models[index].variant;
   let value = initialVariant;
@@ -1191,9 +1216,18 @@ function openCustomVariant(index, groupId = state?.selectedId) {
   dialogCleanup.push(field);
   dialogButton('Cancel', () => closeDialog());
   dialogButton('Use variant', () => {
-    const models = clone(group.models); models[index].variant = value;
-    replaceModels(state, group.id, models);
-    closeDialog(false); edited({ rebuild: true, groupId: group.id, focus: { index, action: 'variant' } });
+    if (state !== editor || state.target.generation !== generation || editingLocked() || operation) {
+      dialogError('The active OMOS target changed while this dialog was open. Close and retry on the current file.');
+      return;
+    }
+    const currentGroup = state.groups.find(item => item.id === group.id);
+    if (!currentGroup || !currentGroup.models[index]) {
+      dialogError('This queue position is no longer available. Close and retry.');
+      return;
+    }
+    const models = clone(currentGroup.models); models[index].variant = value;
+    replaceModels(state, currentGroup.id, models);
+    closeDialog(false); edited({ rebuild: true, groupId: currentGroup.id, focus: { index, action: 'variant' } });
   });
   ui.dialogBody.querySelector('input').focus();
 }
@@ -1201,15 +1235,16 @@ async function prepareReview() {
   if (!state || operation || state.unknown || state.conflict) return;
   const saved = snapshot(state);
   if (!hasPendingEdits(state) || !validateChanges(state)) return;
+  const previewSeq = ++previewFenceSeq;
   const task = operations.begin('preview');
   try {
     const result = await api('/preview', previewBody(saved));
-    if (!acceptPreview(state, saved, result)) { message('The draft changed while preparing the review. Review the current edits again.', 'warning'); return; }
+    if (previewSeq !== previewFenceSeq || !acceptPreview(state, saved, result)) { message('The draft or extension settings changed while preparing the review. Review the current edits again.', 'warning'); return; }
     const count = result.changed.length;
     const context = openDialog('Review all changes', `${count} ${count === 1 ? 'change' : 'changes'} · ${result.target.path}`, { documentMode: true });
     // The preview request temporarily disables the button and can clear native focus.
     dialogFocus.origin = ui.review.node;
-    dialogCancel = () => { state.preview = null; };
+    dialogCancel = () => { if (state) state.preview = null; };
     const inheritance = primaryReviewNotice(saved);
     if (inheritance) context.append(el('p', 'document-note', inheritance));
     const diff = el('pre', 'diff'); diff.dir = 'ltr'; diff.tabIndex = 0; diff.setAttribute('aria-label', 'Configuration changes');
@@ -1220,7 +1255,12 @@ async function prepareReview() {
     }
     ui.dialogBody.append(diff);
     dialogButton('Back to editing', () => closeDialog());
-    dialogButton('Confirm and save', commit, { variant: 'default', disabled: !result.previewToken });
+    const confirmBtn = dialogButton('Confirm and save', commit, { variant: 'default', disabled: !result.previewToken });
+    activeReviewInvalidator = () => {
+      if (state) state.preview = null;
+      confirmBtn.handle.update({ disabled: true });
+      dialogError('Extension settings changed in OpenChamber. Close this review and reload or review again against the current target.');
+    };
   } catch (error) { message(error.message, 'error'); }
   finally { operations.finish(task); }
 }
@@ -1423,6 +1463,8 @@ function openImportDialog(initialText = '') {
   textarea?.focus();
 }
 function openImportPreview(plan, rawText) {
+  const editor = state;
+  const generation = state?.target?.generation ?? null;
   const parts = [
     plan.updates.length ? `${plan.updates.length} to update` : '',
     plan.primaryCreations.length ? `${plan.primaryCreations.length} Orchestrator ${plan.primaryCreations.length === 1 ? 'override' : 'overrides'} to stage` : '',
@@ -1573,8 +1615,8 @@ function openImportPreview(plan, rawText) {
   dialogButton(
     `Stage ${plan.applicableCount} ${plan.applicableCount === 1 ? 'change' : 'changes'}`,
     () => {
-      if (!state || editingLocked() || operation) {
-        dialogError('Import staging is unavailable while another operation is running.');
+      if (!state || state !== editor || state.target.generation !== generation || editingLocked() || operation) {
+        dialogError('The active OMOS target changed or another operation is running. Close and preview the import again.');
         return;
       }
       try {
@@ -1819,28 +1861,51 @@ function applyHostLocale(locale) {
   favoritesPanel?.update();
   refreshDraftTimestamps();
 }
-function applyHostSettings(raw) {
-  const parsed = parsePageHostSettings(raw);
-  hostPreferPickerSetting = parsed.preferHostPicker;
-  const disposition = hostSettingsReloadDisposition({
+function hostSettingsContext() {
+  return {
     editor: state,
     operation,
-    previousKey: lastHostSettingsCoreKey,
-    nextKey: parsed.coreKey,
-  });
-  lastHostSettingsCoreKey = parsed.coreKey;
-  if (disposition === 'reload') {
+    dialogOpen: Boolean(ui.dialog?.open),
+    pickerOpen: Boolean(picker),
+  };
+}
+function handleHostSettingsDecision({ action, invalidateLoad }) {
+  if (action === 'reload') {
+    if (invalidateLoad) {
+      requests.invalidate();
+      catalogRunner.invalidate();
+      const staleTask = activeLoadTask;
+      activeLoadTask = null;
+      if (staleTask) operations.finish(staleTask);
+    }
     void load();
-  } else if (disposition === 'dirty-warning') {
+  } else if (action === 'dirty-warning') {
     if (state) state.preview = null;
     message('Extension settings changed in OpenChamber. Your unsaved draft is retained; reload or discard edits to load the updated target.', 'warning', 'host-settings-change');
     updateStatus();
-  } else if (disposition === 'blocked-unknown') {
+  } else if (action === 'blocked-unknown') {
     message('Extension settings changed in OpenChamber. Check the pending save outcome or open Settings before switching targets.', 'warning', 'host-settings-change');
     updateStatus();
-  } else if (disposition === 'defer') {
-    message('Extension settings changed in OpenChamber. Reload once the current operation finishes.', 'info', 'host-settings-change');
+  } else if (action === 'defer') {
+    message('Extension settings changed in OpenChamber. Reload will apply once the current action or dialog finishes.', 'info', 'host-settings-change');
   }
+}
+function reconcilePendingHostSettings() {
+  if (!hostSettingsCoordinator.hasPending()) return;
+  handleHostSettingsDecision(hostSettingsCoordinator.flush(hostSettingsContext()));
+}
+function applyHostSettings(raw) {
+  const decision = hostSettingsCoordinator.receive(raw, hostSettingsContext());
+  hostPreferPickerSetting = decision.parsed.preferHostPicker;
+  updateHostPickerControl();
+  if (decision.action !== 'initial' && decision.action !== 'noop') {
+    // Immediately revoke active reviews and in-flight previews on core settings changes
+    // even while editor reload itself is deferred behind an open dialog.
+    previewFenceSeq += 1;
+    if (state) state.preview = null;
+    activeReviewInvalidator?.();
+  }
+  handleHostSettingsDecision(decision);
 }
 function openDrafts({ focusDraft, scrollTop = 0, returnFocus } = {}) {
   reopenDismissedFor = targetNoticeKey();
@@ -1954,6 +2019,7 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
     const result = await api('/settings');
     if (!ui.dialog.open || dialogEpoch !== requestedDialog) return;
     settings = result.settings;
+    localSettings = result.localSettings ?? result.settings;
     settingsGeneration = result.generation ?? settingsGeneration;
     customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
     hostManagedFields = Array.isArray(result.hostManagedFields) ? result.hostManagedFields : [];
@@ -1968,11 +2034,11 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
   loading.remove();
   if (nativeSettingsError) dialogError(nativeSettingsError);
   if (hostManagedFields.length > 0) {
-    const note = el('p', 'status-box', 'One or more fields are currently overridden by OpenChamber Settings -> Extensions -> OMOS queues. Clear them there to use local server settings.');
+    const note = el('p', 'status-box', 'One or more fields are currently overridden by OpenChamber Settings -> Extensions -> OMOS queues. Editing below updates only local fallback settings; clear overrides in Extension Settings to use them.');
     note.dataset.tone = 'info';
     form.append(note);
   }
-  const values = { configFile: '', opencodeBin: 'opencode', modelCwd: '', opencodeConfigDir: '', ...settings };
+  const values = { configFile: '', opencodeBin: 'opencode', modelCwd: '', opencodeConfigDir: '', ...(localSettings ?? settings) };
   settingsValues = values;
   initialSettingsValues = clone(values);
   const fields = [];
@@ -2020,6 +2086,7 @@ async function openSettings({ favoritesOpen = false, marketplaceOpen = false } =
         post: next => api('/settings', next),
         async apply(result, { preserved }) {
           settings = result.settings;
+          localSettings = result.localSettings ?? result.settings;
           settingsGeneration = result.generation ?? null;
           customModelContext = typeof result.customModelContext === 'boolean' ? result.customModelContext : null;
           hostManagedFields = Array.isArray(result.hostManagedFields) ? result.hostManagedFields : [];

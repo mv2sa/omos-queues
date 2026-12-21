@@ -9,7 +9,7 @@ import {
   shouldPollCatalog, catalogPollDelayMs, shouldHandleCatalogEvent,
   createCatalogRequestRunner, CATALOG_FALLBACK_POLL_MS, CATALOG_PUSH_WATCHDOG_MS,
   normalizeHostLocale, formatLocaleTimestamp, parsePageHostSettings,
-  hostSettingsReloadDisposition, shouldDirectHostModelPick,
+  hostSettingsReloadDisposition, createHostSettingsCoordinator, shouldDirectHostModelPick,
 } from '../../src/page/controller.js';
 import {
   clone, pathKey, createEditor, replaceModels, snapshot, canDiscardSnapshot,
@@ -844,6 +844,8 @@ test('parsePageHostSettings and hostSettingsReloadDisposition protect drafts and
   assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: toggledOnly.coreKey }), 'noop');
   assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'reload');
   assert.equal(hostSettingsReloadDisposition({ editor, operation: 'commit', previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'defer');
+  assert.equal(hostSettingsReloadDisposition({ editor, dialogOpen: true, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'defer');
+  assert.equal(hostSettingsReloadDisposition({ editor, pickerOpen: true, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'defer');
 
   // Dirty editor retains unsaved edits instead of silently reloading.
   changed(editor);
@@ -855,6 +857,39 @@ test('parsePageHostSettings and hostSettingsReloadDisposition protect drafts and
   editor.unknown = null;
   editor.pendingCommit = { saved: snapshot(editor) };
   assert.equal(hostSettingsReloadDisposition({ editor, previousKey: baseline.coreKey, nextKey: retargeted.coreKey }), 'blocked-unknown');
+
+  // Coordinator retains deferred pending changes across dialogs/operations, invalidates obsolete loads,
+  // and re-evaluates dirty/unknown guards when the blocking action finishes.
+  const coord = createHostSettingsCoordinator();
+  const cleanEditor = fixture();
+  assert.equal(coord.receive({ 'config-path': '/srv/a.jsonc' }, { editor: cleanEditor }).action, 'initial');
+  assert.equal(coord.hasPending(), false);
+
+  // Change while a modal dialog (e.g. Custom variant) is open defers and stays pending.
+  const whileDialog = coord.receive({ 'config-path': '/srv/b.jsonc' }, { editor: cleanEditor, dialogOpen: true });
+  assert.equal(whileDialog.action, 'defer');
+  assert.equal(coord.hasPending(), true);
+
+  // Closing the dialog without edits flushes to a reload!
+  const afterDialogClean = coord.flush({ editor: cleanEditor, dialogOpen: false });
+  assert.equal(afterDialogClean.action, 'reload');
+  assert.equal(afterDialogClean.invalidateLoad, false);
+  assert.equal(coord.hasPending(), false);
+
+  // Second change arriving mid-load supersedes the obsolete in-flight load immediately!
+  const midLoad = coord.receive({ 'config-path': '/srv/c.jsonc' }, { editor: cleanEditor, operation: 'load' });
+  assert.equal(midLoad.action, 'reload');
+  assert.equal(midLoad.invalidateLoad, true);
+  assert.equal(coord.hasPending(), false);
+
+  // Change deferred while dialog is open, then user stages an edit before closing -> flushes to dirty-warning.
+  const whileDialog2 = coord.receive({ 'config-path': '/srv/d.jsonc' }, { editor: cleanEditor, dialogOpen: true });
+  assert.equal(whileDialog2.action, 'defer');
+  assert.equal(coord.hasPending(), true);
+  changed(cleanEditor);
+  const afterDialogDirty = coord.flush({ editor: cleanEditor, dialogOpen: false });
+  assert.equal(afterDialogDirty.action, 'dirty-warning');
+  assert.equal(coord.hasPending(), false);
 });
 
 test('shouldDirectHostModelPick requires both prefer-host-picker and eligible host picker context', () => {

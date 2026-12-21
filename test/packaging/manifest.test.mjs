@@ -19,7 +19,7 @@ const readJson = async (relative) => JSON.parse(await fs.readFile(path.join(REPO
 test('package.json keeps the supported private identity and manifest', async () => {
   const document = await readJson('package.json');
   assert.equal(document.name, PACKAGE_NAME);
-  assert.equal(document.version, '0.3.5');
+  assert.equal(document.version, '0.3.6');
   assert.equal(document.private, true, 'the package must never be publishable');
   assert.equal(document.type, 'module');
 
@@ -134,8 +134,8 @@ test('dependencies and the lockfile are pinned to the approved versions', async 
   const lock = parseJsonc(lockText, errors, { allowTrailingComma: true });
   assert.deepEqual(errors, [], 'bun.lock must parse as JSONC');
   const workspace = lock.workspaces[''];
-  assert.deepEqual(workspace.dependencies, { '@openchamber/sdk': '2.11.0', 'jsonc-parser': '3.3.1' });
-  assert.match(lock.packages['@openchamber/sdk'][0], /^@openchamber\/sdk@2\.11\.0$/);
+  assert.deepEqual(workspace.dependencies, { '@openchamber/sdk': '2.11.1', 'jsonc-parser': '3.3.1' });
+  assert.match(lock.packages['@openchamber/sdk'][0], /^@openchamber\/sdk@2\.11\.1$/);
   assert.match(lock.packages['jsonc-parser'][0], /^jsonc-parser@3\.3\.1$/);
   assert.match(lock.packages['@openchamber/sdk'][3], /^sha512-/);
   assert.match(lock.packages['jsonc-parser'][3], /^sha512-/);
@@ -161,7 +161,7 @@ test('the payload whitelist is exact and contains no source or dependencies', ()
 
 test('third-party notices cover every bundled dependency', async () => {
   const notices = await fs.readFile(path.join(REPO_ROOT, 'THIRD_PARTY_NOTICES.md'), 'utf8');
-  for (const name of ['@openchamber/sdk 2.11.0', 'jsonc-parser 3.3.1', 'Permission is hereby granted']) {
+  for (const name of ['@openchamber/sdk 2.11.1', 'jsonc-parser 3.3.1', 'Permission is hereby granted']) {
     assert.ok(notices.includes(name), `THIRD_PARTY_NOTICES.md must mention ${name}`);
   }
 });
