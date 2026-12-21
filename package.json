@@ -1,6 +1,6 @@
 {
   "name": "omos-queues-extension",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -14,7 +14,7 @@
       "panel": {
         "id": "omos-queues",
         "name": "OMOS queues",
-        "icon": "stack"
+        "icon": "icon.svg"
       },
       "page": {
         "entry": "page/index.html",

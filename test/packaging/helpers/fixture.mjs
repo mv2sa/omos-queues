@@ -94,6 +94,7 @@ export async function manifestText(version = null) {
 
 async function writeDocuments(root, version) {
   await writeText(path.join(root, 'package.json'), await manifestText(version));
+  await writeText(path.join(root, 'icon.svg'), await fs.readFile(path.join(REPO_ROOT, 'icon.svg'), 'utf8'));
   await writeText(path.join(root, 'THIRD_PARTY_NOTICES.md'), await fs.readFile(path.join(REPO_ROOT, 'THIRD_PARTY_NOTICES.md'), 'utf8'));
   for (const [relative, text] of Object.entries(DOCUMENT_FILES)) await writeText(path.join(root, relative), text);
   for (const [relative, text] of Object.entries(SOURCE_FILES)) await writeText(path.join(root, relative), text);
