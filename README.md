@@ -49,5 +49,6 @@ Favorites are local to the extension on the connected instance. You can optional
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for running checks and writing a useful issue or pull request. The [technical contract](CONTRACT.md) describes the write boundaries. Browser emulation is not a physical-device test.
+Run `bun run check` after installing the pinned dependencies to run the local build, tests, and package checks.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled dependency notices.
